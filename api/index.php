@@ -1,0 +1,721 @@
+<?php
+declare(strict_types=1);
+
+$config = require __DIR__ . '/config.php';
+header('Content-Type: application/json; charset=utf-8');
+header('Access-Control-Allow-Origin: ' . $config['cors_origin']);
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization');
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+final class ApiError extends RuntimeException
+{
+    public function __construct(public readonly int $status, string $message)
+    {
+        parent::__construct($message);
+    }
+}
+
+function respond(array $body, int $status = 200): never
+{
+    http_response_code($status);
+    echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+function fail(int $status, string $message): never
+{
+    throw new ApiError($status, $message);
+}
+
+function database(array $config): PDO
+{
+    static $connection;
+    if ($connection instanceof PDO) {
+        return $connection;
+    }
+
+    $dsn = sprintf(
+        'mysql:host=%s;dbname=%s;charset=utf8mb4',
+        $config['db_host'],
+        $config['db_name']
+    );
+    $connection = new PDO($dsn, $config['db_user'], $config['db_password'], [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES => false,
+    ]);
+    return $connection;
+}
+
+function requestBody(): array
+{
+    $body = json_decode(file_get_contents('php://input') ?: '', true);
+    if (!is_array($body)) {
+        fail(400, 'Request body must be valid JSON.');
+    }
+    return $body;
+}
+
+function bearerToken(): ?string
+{
+    $header = $_SERVER['HTTP_AUTHORIZATION']
+        ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
+        ?? '';
+    if ($header === '' && function_exists('getallheaders')) {
+        $headers = getallheaders();
+        $header = $headers['Authorization'] ?? $headers['authorization'] ?? '';
+    }
+    if (!preg_match('/^Bearer\s+([A-Za-z0-9._~-]+)$/i', $header, $matches)) {
+        return null;
+    }
+    return $matches[1];
+}
+
+function base64UrlEncode(string $value): string
+{
+    return rtrim(strtr(base64_encode($value), '+/', '-_'), '=');
+}
+
+function base64UrlDecode(string $value): string|false
+{
+    return base64_decode(strtr($value, '-_', '+/'), true);
+}
+
+function issueToken(array $user, string $secret): string
+{
+    if (strlen($secret) < 32) {
+        fail(503, 'Token signing secret is unavailable. Allow the API folder to write its local key or set SAKAYKO_TOKEN_SECRET to at least 32 characters.');
+    }
+
+    $payload = base64UrlEncode(json_encode([
+        'sub' => (int)$user['user_id'],
+        'role' => $user['role'],
+        'exp' => time() + 43200,
+    ], JSON_THROW_ON_ERROR));
+    $signature = base64UrlEncode(hash_hmac('sha256', $payload, $secret, true));
+    return $payload . '.' . $signature;
+}
+
+function authenticatedUser(PDO $pdo, string $secret, bool $adminOnly = false): array
+{
+    if (strlen($secret) < 32) {
+        fail(503, 'Token signing secret is unavailable. Allow the API folder to write its local key or set SAKAYKO_TOKEN_SECRET to at least 32 characters.');
+    }
+
+    $token = bearerToken();
+    if ($token === null) {
+        fail(401, 'Sign in to continue.');
+    }
+    $parts = explode('.', $token);
+    if (count($parts) !== 2) {
+        fail(401, 'Your session is invalid. Sign in again.');
+    }
+    [$payload, $signature] = $parts;
+    $expected = base64UrlEncode(hash_hmac('sha256', $payload, $secret, true));
+    $decoded = base64UrlDecode($payload);
+    $claims = $decoded === false ? null : json_decode($decoded, true);
+    if (!hash_equals($expected, $signature)
+        || !is_array($claims)
+        || !isset($claims['sub'], $claims['exp'])
+        || (int)$claims['exp'] <= time()) {
+        fail(401, 'Your session has expired. Sign in again.');
+    }
+
+    $statement = $pdo->prepare(
+        'SELECT user_id, fullname, email, role
+         FROM users WHERE user_id = ? AND account_status = "active"'
+    );
+    $statement->execute([(int)$claims['sub']]);
+    $user = $statement->fetch();
+    if (!$user || ($adminOnly && $user['role'] !== 'admin')) {
+        fail(403, 'You do not have permission to access this resource.');
+    }
+    return $user;
+}
+
+function parseDate(string $date): string
+{
+    $parsed = DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+    if (!$parsed || $parsed->format('Y-m-d') !== $date) {
+        fail(400, 'Travel date must use YYYY-MM-DD format.');
+    }
+    return $date;
+}
+
+function scheduleRows(PDO $pdo, array $filters = []): array
+{
+    $sql = '
+        SELECT s.schedule_id, s.route_id, r.origin, r.destination,
+               r.estimated_duration, r.fare, s.departure_datetime,
+               s.arrival_datetime, b.bus_id, b.bus_number, b.bus_name,
+               b.bus_type, b.total_seats,
+               COUNT(DISTINCT bs.seat_id) AS registered_seats,
+               COUNT(DISTINCT CASE
+                   WHEN res.reservation_status IN ("pending", "confirmed")
+                   THEN bs.seat_id END) AS reserved_seats
+        FROM schedules s
+        JOIN routes r ON r.route_id = s.route_id
+        JOIN buses b ON b.bus_id = s.bus_id
+        LEFT JOIN bus_seats bs ON bs.bus_id = b.bus_id
+        LEFT JOIN reservation_seats rs ON rs.seat_id = bs.seat_id
+        LEFT JOIN reservations res
+               ON res.reservation_id = rs.reservation_id
+              AND res.schedule_id = s.schedule_id
+        WHERE r.route_status = "active"
+          AND s.schedule_status = "scheduled"
+          AND b.bus_status = "active"';
+    $params = [];
+
+    if (isset($filters['origin'])) {
+        $sql .= ' AND r.origin = ?';
+        $params[] = $filters['origin'];
+    }
+    if (isset($filters['destination'])) {
+        $sql .= ' AND r.destination = ?';
+        $params[] = $filters['destination'];
+    }
+    if (isset($filters['date'])) {
+        $sql .= ' AND DATE(s.departure_datetime) = ?';
+        $params[] = $filters['date'];
+    } elseif (empty($filters['admin'])) {
+        $sql .= ' AND s.departure_datetime >= NOW()';
+    }
+
+    $sql .= '
+        GROUP BY s.schedule_id, s.route_id, r.origin, r.destination,
+                 r.estimated_duration, r.fare, s.departure_datetime,
+                 s.arrival_datetime, b.bus_id, b.bus_number, b.bus_name,
+                 b.bus_type, b.total_seats
+        ORDER BY s.departure_datetime ASC';
+
+    $statement = $pdo->prepare($sql);
+    $statement->execute($params);
+    $rows = $statement->fetchAll();
+    foreach ($rows as &$row) {
+        $registered = (int)$row['registered_seats'];
+        $row['available_seats'] = max(
+            0,
+            $registered - (int)$row['reserved_seats']
+        );
+        $row['fare'] = (float)$row['fare'];
+        $row['schedule_id'] = (int)$row['schedule_id'];
+        $row['route_id'] = (int)$row['route_id'];
+        $row['bus_id'] = (int)$row['bus_id'];
+        unset($row['registered_seats'], $row['reserved_seats']);
+    }
+    return $rows;
+}
+
+function reservationRows(PDO $pdo, ?int $userId): array
+{
+    $sql = '
+        SELECT res.reservation_id, res.reference_number, res.schedule_id,
+               res.booking_date, res.total_amount, res.reservation_status,
+               r.origin, r.destination, r.estimated_duration, r.fare,
+               s.departure_datetime, s.arrival_datetime, b.bus_name,
+               GROUP_CONCAT(bs.seat_number ORDER BY bs.seat_number SEPARATOR ",") AS seat_numbers
+        FROM reservations res
+        JOIN schedules s ON s.schedule_id = res.schedule_id
+        JOIN routes r ON r.route_id = s.route_id
+        JOIN buses b ON b.bus_id = s.bus_id
+        LEFT JOIN reservation_seats rs ON rs.reservation_id = res.reservation_id
+        LEFT JOIN bus_seats bs ON bs.seat_id = rs.seat_id';
+    $params = [];
+    if ($userId !== null) {
+        $sql .= ' WHERE res.user_id = ?';
+        $params[] = $userId;
+    }
+    $sql .= '
+        GROUP BY res.reservation_id, res.reference_number, res.schedule_id,
+                 res.booking_date, res.total_amount, res.reservation_status,
+                 r.origin, r.destination, r.estimated_duration, r.fare,
+                 s.departure_datetime, s.arrival_datetime, b.bus_name
+        ORDER BY res.booking_date DESC';
+    $statement = $pdo->prepare($sql);
+    $statement->execute($params);
+    $rows = $statement->fetchAll();
+    foreach ($rows as &$row) {
+        $row['reservation_id'] = (int)$row['reservation_id'];
+        $row['schedule_id'] = (int)$row['schedule_id'];
+        $row['total_amount'] = (float)$row['total_amount'];
+        $row['fare'] = (float)$row['fare'];
+        $row['seats'] = $row['seat_numbers'] === null || $row['seat_numbers'] === ''
+            ? []
+            : explode(',', $row['seat_numbers']);
+        unset($row['seat_numbers']);
+    }
+    return $rows;
+}
+
+try {
+    $pdo = database($config);
+    $method = $_SERVER['REQUEST_METHOD'];
+    $action = $_GET['action'] ?? '';
+
+    if ($method === 'GET' && $action === 'cities') {
+        $statement = $pdo->query(
+            'SELECT city FROM (
+                SELECT origin AS city FROM routes WHERE route_status = "active"
+                UNION
+                SELECT destination AS city FROM routes WHERE route_status = "active"
+            ) route_cities ORDER BY city'
+        );
+        $cities = array_column($statement->fetchAll(), 'city');
+        $cities = array_values(array_unique(array_merge(
+            $cities,
+            [
+                'Manila',
+                'Baguio',
+                'La Union',
+                'Cebu City',
+                'Dumaguete',
+                'Iloilo City',
+                'Bacolod City',
+            ]
+        )));
+        sort($cities, SORT_NATURAL | SORT_FLAG_CASE);
+        respond(['data' => $cities]);
+    }
+
+    if ($method === 'GET' && $action === 'schedules') {
+        $origin = trim((string)($_GET['origin'] ?? ''));
+        $destination = trim((string)($_GET['destination'] ?? ''));
+        $date = parseDate((string)($_GET['date'] ?? ''));
+        if ($origin === '' || $destination === '') {
+            fail(400, 'Select both an origin and destination.');
+        }
+        respond(['data' => scheduleRows($pdo, [
+            'origin' => $origin,
+            'destination' => $destination,
+            'date' => $date,
+        ])]);
+    }
+
+    if ($method === 'GET' && $action === 'seats') {
+        $scheduleId = filter_var($_GET['schedule_id'] ?? null, FILTER_VALIDATE_INT);
+        if (!$scheduleId) {
+            fail(400, 'A valid schedule_id is required.');
+        }
+        $statement = $pdo->prepare(
+            'SELECT b.bus_id
+             FROM schedules s JOIN buses b ON b.bus_id = s.bus_id
+             WHERE s.schedule_id = ? AND s.schedule_status = "scheduled"
+               AND b.bus_status = "active"'
+        );
+        $statement->execute([$scheduleId]);
+        $busId = $statement->fetchColumn();
+        if (!$busId) {
+            fail(404, 'This schedule is no longer available.');
+        }
+        $statement = $pdo->prepare(
+            'SELECT bs.seat_id, bs.seat_number,
+                    CASE WHEN occupied.seat_id IS NULL THEN 1 ELSE 0 END AS is_available
+             FROM bus_seats bs
+             LEFT JOIN (
+                 SELECT DISTINCT rs.seat_id
+                 FROM reservation_seats rs
+                 JOIN reservations res ON res.reservation_id = rs.reservation_id
+                 WHERE res.schedule_id = ?
+                   AND res.reservation_status IN ("pending", "confirmed")
+             ) occupied ON occupied.seat_id = bs.seat_id
+             WHERE bs.bus_id = ?
+             ORDER BY bs.seat_number'
+        );
+        $statement->execute([$scheduleId, $busId]);
+        $seats = $statement->fetchAll();
+        foreach ($seats as &$seat) {
+            $seat['seat_id'] = (int)$seat['seat_id'];
+            $seat['is_available'] = (bool)$seat['is_available'];
+        }
+        respond(['data' => $seats]);
+    }
+
+    if ($method === 'POST' && $action === 'register') {
+        if (strlen($config['token_secret']) < 32) {
+            fail(503, 'Token signing secret is unavailable. Allow the API folder to write its local key or set SAKAYKO_TOKEN_SECRET to at least 32 characters.');
+        }
+        $body = requestBody();
+        $name = trim((string)($body['fullname'] ?? ''));
+        $email = strtolower(trim((string)($body['email'] ?? '')));
+        $password = (string)($body['password'] ?? '');
+        if ($name === '' || mb_strlen($name) > 100) {
+            fail(400, 'Enter your full name (up to 100 characters).');
+        }
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 100) {
+            fail(400, 'Enter a valid email address.');
+        }
+        $passwordLength = mb_strlen($password, 'UTF-8');
+        if ($passwordLength < 8 || $passwordLength > 16) {
+            fail(400, 'Password must be between 8 and 16 characters.');
+        }
+        $statement = $pdo->prepare(
+            'INSERT INTO users (fullname, email, password, role, account_status)
+             VALUES (?, ?, ?, "passenger", "active")'
+        );
+        try {
+            $statement->execute([$name, $email, password_hash($password, PASSWORD_DEFAULT)]);
+        } catch (PDOException $error) {
+            if ($error->getCode() === '23000') {
+                fail(409, 'An account with this email already exists.');
+            }
+            throw $error;
+        }
+        $user = [
+            'user_id' => (int)$pdo->lastInsertId(),
+            'fullname' => $name,
+            'email' => $email,
+            'role' => 'passenger',
+        ];
+        respond(['data' => [
+            'token' => issueToken($user, $config['token_secret']),
+            'user' => $user,
+        ]], 201);
+    }
+
+    if ($method === 'POST' && $action === 'admin-register') {
+        authenticatedUser($pdo, $config['token_secret'], true);
+        $body = requestBody();
+        $name = trim((string)($body['fullname'] ?? ''));
+        $email = strtolower(trim((string)($body['email'] ?? '')));
+        $password = (string)($body['password'] ?? '');
+        if ($name === '' || mb_strlen($name) > 100) {
+            fail(400, 'Enter the administrator’s full name (up to 100 characters).');
+        }
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 100) {
+            fail(400, 'Enter a valid email address.');
+        }
+        $passwordLength = mb_strlen($password, 'UTF-8');
+        if ($passwordLength < 8 || $passwordLength > 16) {
+            fail(400, 'Password must be between 8 and 16 characters.');
+        }
+        $statement = $pdo->prepare(
+            'INSERT INTO users (fullname, email, password, role, account_status)
+             VALUES (?, ?, ?, "admin", "active")'
+        );
+        try {
+            $statement->execute([$name, $email, password_hash($password, PASSWORD_DEFAULT)]);
+        } catch (PDOException $error) {
+            if ($error->getCode() === '23000') {
+                fail(409, 'An account with this email already exists.');
+            }
+            throw $error;
+        }
+        respond(['data' => [
+            'user_id' => (int)$pdo->lastInsertId(),
+            'fullname' => $name,
+            'email' => $email,
+            'role' => 'admin',
+        ]], 201);
+    }
+
+    if ($method === 'POST' && $action === 'login') {
+        $body = requestBody();
+        $email = strtolower(trim((string)($body['email'] ?? '')));
+        $password = (string)($body['password'] ?? '');
+        $statement = $pdo->prepare(
+            'SELECT user_id, fullname, email, password, role
+             FROM users WHERE email = ? AND account_status = "active"'
+        );
+        $statement->execute([$email]);
+        $user = $statement->fetch();
+        if (!$user || !password_verify($password, $user['password'])) {
+            fail(401, 'Email or password is incorrect.');
+        }
+        unset($user['password']);
+        $user['user_id'] = (int)$user['user_id'];
+        respond(['data' => [
+            'token' => issueToken($user, $config['token_secret']),
+            'user' => $user,
+        ]]);
+    }
+
+    if ($method === 'GET' && $action === 'reservations') {
+        $user = authenticatedUser($pdo, $config['token_secret']);
+        $all = $user['role'] === 'admin' && ($_GET['all'] ?? '') === '1';
+        respond(['data' => reservationRows($pdo, $all ? null : (int)$user['user_id'])]);
+    }
+
+    if ($method === 'POST' && $action === 'reservations') {
+        $user = authenticatedUser($pdo, $config['token_secret']);
+        $body = requestBody();
+        $scheduleId = filter_var($body['schedule_id'] ?? null, FILTER_VALIDATE_INT);
+        $seatIds = $body['seat_ids'] ?? null;
+        if (!$scheduleId || !is_array($seatIds) || count($seatIds) < 1 || count($seatIds) > 8) {
+            fail(400, 'Choose between 1 and 8 seats for a valid schedule.');
+        }
+        foreach ($seatIds as $seatId) {
+            if (!is_int($seatId) || $seatId < 1) {
+                fail(400, 'Seat selection is invalid.');
+            }
+        }
+        $seatIds = array_values(array_unique($seatIds));
+        if (count($seatIds) !== count($body['seat_ids'])) {
+            fail(400, 'A seat can only be selected once.');
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $statement = $pdo->prepare(
+                'SELECT s.schedule_id, s.bus_id, r.fare
+                 FROM schedules s
+                 JOIN routes r ON r.route_id = s.route_id
+                 JOIN buses b ON b.bus_id = s.bus_id
+                 WHERE s.schedule_id = ? AND s.schedule_status = "scheduled"
+                   AND r.route_status = "active" AND b.bus_status = "active"
+                   AND s.departure_datetime > NOW()
+                 FOR UPDATE'
+            );
+            $statement->execute([$scheduleId]);
+            $schedule = $statement->fetch();
+            if (!$schedule) {
+                fail(404, 'This schedule is no longer available.');
+            }
+
+            $statement = $pdo->prepare(
+                'SELECT seat_id, seat_number FROM bus_seats
+                 WHERE bus_id = ? ORDER BY seat_id FOR UPDATE'
+            );
+            $statement->execute([(int)$schedule['bus_id']]);
+            $busSeats = $statement->fetchAll();
+            $seatLabels = [];
+            foreach ($busSeats as $seat) {
+                $seatLabels[(int)$seat['seat_id']] = $seat['seat_number'];
+            }
+            foreach ($seatIds as $seatId) {
+                if (!array_key_exists($seatId, $seatLabels)) {
+                    fail(400, 'One or more selected seats do not belong to this bus.');
+                }
+            }
+
+            $statement = $pdo->prepare(
+                'SELECT DISTINCT rs.seat_id
+                 FROM reservation_seats rs
+                 JOIN reservations res ON res.reservation_id = rs.reservation_id
+                 WHERE res.schedule_id = ?
+                   AND res.reservation_status IN ("pending", "confirmed")'
+            );
+            $statement->execute([$scheduleId]);
+            $occupied = array_map('intval', array_column($statement->fetchAll(), 'seat_id'));
+            if (array_intersect($seatIds, $occupied)) {
+                fail(409, 'One or more selected seats have just been reserved. Choose different seats.');
+            }
+
+            $fare = (float)$schedule['fare'];
+            $reference = 'SK' . strtoupper(bin2hex(random_bytes(5)));
+            $statement = $pdo->prepare(
+                'INSERT INTO reservations
+                    (reference_number, user_id, schedule_id, total_amount, reservation_status)
+                 VALUES (?, ?, ?, ?, "pending")'
+            );
+            $statement->execute([
+                $reference,
+                (int)$user['user_id'],
+                (int)$scheduleId,
+                $fare * count($seatIds),
+            ]);
+            $reservationId = (int)$pdo->lastInsertId();
+            $statement = $pdo->prepare(
+                'INSERT INTO reservation_seats (reservation_id, seat_id, seat_price)
+                 VALUES (?, ?, ?)'
+            );
+            foreach ($seatIds as $seatId) {
+                $statement->execute([$reservationId, $seatId, $fare]);
+            }
+            $pdo->commit();
+            respond(['data' => [
+                'reservation_id' => $reservationId,
+                'reference_number' => $reference,
+                'schedule_id' => (int)$scheduleId,
+                'total_amount' => $fare * count($seatIds),
+                'reservation_status' => 'pending',
+                'seats' => array_map(
+                    static fn(int $id): string => $seatLabels[$id],
+                    $seatIds
+                ),
+            ]], 201);
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $error;
+        }
+    }
+
+    if ($method === 'POST' && $action === 'cancel') {
+        $user = authenticatedUser($pdo, $config['token_secret']);
+        $body = requestBody();
+        $reservationId = filter_var($body['reservation_id'] ?? null, FILTER_VALIDATE_INT);
+        if (!$reservationId) {
+            fail(400, 'A valid reservation_id is required.');
+        }
+        $pdo->beginTransaction();
+        try {
+            $statement = $pdo->prepare(
+                'SELECT reservation_id, user_id, reservation_status
+                 FROM reservations WHERE reservation_id = ? FOR UPDATE'
+            );
+            $statement->execute([$reservationId]);
+            $reservation = $statement->fetch();
+            if (!$reservation) {
+                fail(404, 'Reservation not found.');
+            }
+            if ($user['role'] !== 'admin' && (int)$reservation['user_id'] !== (int)$user['user_id']) {
+                fail(403, 'You can only cancel your own reservations.');
+            }
+            if (!in_array($reservation['reservation_status'], ['pending', 'confirmed'], true)) {
+                fail(409, 'This reservation can no longer be cancelled.');
+            }
+            $statement = $pdo->prepare(
+                'UPDATE reservations SET reservation_status = "cancelled"
+                 WHERE reservation_id = ?'
+            );
+            $statement->execute([$reservationId]);
+            $statement = $pdo->prepare(
+                'INSERT INTO cancellations (reservation_id, cancelled_by, cancellation_reason)
+                 VALUES (?, ?, ?)'
+            );
+            $statement->execute([
+                $reservationId,
+                (int)$user['user_id'],
+                trim((string)($body['reason'] ?? 'Cancelled by passenger')),
+            ]);
+            $pdo->commit();
+            respond(['data' => ['reservation_id' => (int)$reservationId, 'reservation_status' => 'cancelled']]);
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $error;
+        }
+    }
+
+    if ($method === 'POST' && $action === 'confirm') {
+        $user = authenticatedUser($pdo, $config['token_secret'], true);
+        $body = requestBody();
+        $reservationId = filter_var($body['reservation_id'] ?? null, FILTER_VALIDATE_INT);
+        if (!$reservationId) {
+            fail(400, 'A valid reservation_id is required.');
+        }
+        $pdo->beginTransaction();
+        try {
+            $statement = $pdo->prepare(
+                'SELECT reservation_status
+                 FROM reservations WHERE reservation_id = ? FOR UPDATE'
+            );
+            $statement->execute([$reservationId]);
+            $status = $statement->fetchColumn();
+            if ($status === false) {
+                fail(404, 'Reservation not found.');
+            }
+            if ($status !== 'pending') {
+                fail(409, 'Only pending reservations can be confirmed.');
+            }
+            $statement = $pdo->prepare(
+                'UPDATE reservations SET reservation_status = "confirmed"
+                 WHERE reservation_id = ?'
+            );
+            $statement->execute([$reservationId]);
+            $pdo->commit();
+            respond(['data' => [
+                'reservation_id' => (int)$reservationId,
+                'reservation_status' => 'confirmed',
+            ]]);
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $error;
+        }
+    }
+
+    if ($method === 'GET' && $action === 'admin') {
+        authenticatedUser($pdo, $config['token_secret'], true);
+        $section = (string)($_GET['section'] ?? 'overview');
+        if ($section === 'routes') {
+            $statement = $pdo->query(
+                'SELECT r.route_id, r.origin, r.destination, r.distance,
+                        r.estimated_duration, r.fare, r.route_status,
+                        COUNT(DISTINCT s.schedule_id) AS schedules
+                 FROM routes r LEFT JOIN schedules s ON s.route_id = r.route_id
+                 GROUP BY r.route_id, r.origin, r.destination, r.distance,
+                          r.estimated_duration, r.fare, r.route_status
+                 ORDER BY r.origin, r.destination'
+            );
+            respond(['data' => $statement->fetchAll()]);
+        }
+        if ($section === 'schedules') {
+            respond(['data' => scheduleRows($pdo, ['admin' => true])]);
+        }
+        if ($section === 'passengers') {
+            $statement = $pdo->query(
+                'SELECT u.user_id, u.fullname, u.email, u.contact_number,
+                        COUNT(r.reservation_id) AS reservations
+                 FROM users u LEFT JOIN reservations r ON r.user_id = u.user_id
+                 WHERE u.role = "passenger"
+                 GROUP BY u.user_id, u.fullname, u.email, u.contact_number
+                 ORDER BY u.fullname'
+            );
+            respond(['data' => $statement->fetchAll()]);
+        }
+        if ($section === 'admins') {
+            $statement = $pdo->query(
+                'SELECT user_id, fullname, email, account_status, created_at
+                 FROM users WHERE role = "admin"
+                 ORDER BY fullname'
+            );
+            respond(['data' => $statement->fetchAll()]);
+        }
+        if ($section !== 'overview') {
+            fail(400, 'Unknown admin section.');
+        }
+        $data = [];
+        $data['active_routes'] = (int)$pdo->query(
+            'SELECT COUNT(*) FROM routes WHERE route_status = "active"'
+        )->fetchColumn();
+        $data['today_departures'] = (int)$pdo->query(
+            'SELECT COUNT(*) FROM schedules
+             WHERE schedule_status = "scheduled" AND DATE(departure_datetime) = CURDATE()'
+        )->fetchColumn();
+        $data['active_reservations'] = (int)$pdo->query(
+            'SELECT COUNT(*) FROM reservations
+             WHERE reservation_status IN ("pending", "confirmed")'
+        )->fetchColumn();
+        $data['seats_available'] = (int)$pdo->query(
+            '            SELECT COALESCE(SUM(GREATEST(
+               COALESCE(seat_counts.registered_seats, 0)
+                    - COALESCE(reserved.reserved_seats, 0), 0
+            )), 0)
+             FROM schedules s
+             JOIN buses b ON b.bus_id = s.bus_id
+             LEFT JOIN (
+                 SELECT bus_id, COUNT(*) AS registered_seats
+                 FROM bus_seats GROUP BY bus_id
+             ) seat_counts ON seat_counts.bus_id = b.bus_id
+             LEFT JOIN (
+                 SELECT res.schedule_id, COUNT(DISTINCT rs.seat_id) AS reserved_seats
+                 FROM reservations res
+                 JOIN reservation_seats rs ON rs.reservation_id = res.reservation_id
+                 WHERE res.reservation_status IN ("pending", "confirmed")
+                 GROUP BY res.schedule_id
+             ) reserved ON reserved.schedule_id = s.schedule_id
+             WHERE s.schedule_status = "scheduled" AND s.departure_datetime >= NOW()'
+        )->fetchColumn();
+        $data['recent_reservations'] = array_slice(reservationRows($pdo, null), 0, 5);
+        respond(['data' => $data]);
+    }
+
+    fail(404, 'API endpoint not found.');
+} catch (ApiError $error) {
+    respond(['error' => $error->getMessage()], $error->status);
+} catch (PDOException $error) {
+    error_log('SakayKo database error: ' . $error->getMessage());
+    respond(['error' => 'Unable to access the SakayKo database. Check the API database configuration.'], 503);
+} catch (Throwable $error) {
+    error_log('SakayKo API error: ' . $error->getMessage());
+    respond(['error' => 'An unexpected server error occurred.'], 500);
+}

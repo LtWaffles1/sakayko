@@ -1,0 +1,9 @@
+{
+  "name": "SakayKo – Bus Reservation",
+  "short_name": "SakayKo",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#F5F7FB",
+  "theme_color": "#153E75",
+  "description": "Book your next bus trip with SakayKo."
+}
