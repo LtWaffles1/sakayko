@@ -326,6 +326,72 @@ ALTER TABLE `users`
   MODIFY `user_id` int(11) NOT NULL AUTO_INCREMENT;
 
 --
+-- Seed 20 Tours, 40 Standard, and 40 Economy buses with 40 seats each
+--
+INSERT INTO `buses`
+  (`bus_number`, `bus_name`, `bus_type`, `total_seats`, `bus_status`)
+SELECT CONCAT('SK-BUS-', LPAD(numbers.bus_no, 3, '0')),
+       CONCAT('Bus ', LPAD(numbers.bus_no, 3, '0')),
+       CASE
+         WHEN numbers.bus_no <= 20 THEN 'Tours'
+         WHEN numbers.bus_no <= 60 THEN 'Standard'
+         ELSE 'Economy'
+       END,
+       40,
+       'active'
+FROM (
+  SELECT tens.digit * 10 + ones.digit + 1 AS bus_no
+  FROM (
+    SELECT 0 AS digit UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL
+    SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL
+    SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9
+  ) tens
+  CROSS JOIN (
+    SELECT 0 AS digit UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL
+    SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL
+    SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9
+  ) ones
+) numbers;
+
+INSERT INTO `bus_seats` (`bus_id`, `seat_number`)
+SELECT buses.bus_id,
+       CONCAT(seat_rows.row_num, CHAR(65 + seat_columns.column_num))
+FROM `buses` buses
+CROSS JOIN (
+  SELECT 1 AS row_num UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL
+  SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL
+  SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9 UNION ALL SELECT 10
+) seat_rows
+CROSS JOIN (
+  SELECT 0 AS column_num UNION ALL SELECT 1 UNION ALL
+  SELECT 2 UNION ALL SELECT 3
+) seat_columns
+WHERE buses.bus_number REGEXP '^SK-BUS-[0-9]{3}$'
+  AND CAST(SUBSTRING(buses.bus_number, 8) AS UNSIGNED) BETWEEN 1 AND 100;
+
+--
+-- Seed an upcoming sample route and trip
+--
+INSERT INTO `routes`
+  (`origin`, `destination`, `estimated_duration`, `fare`, `route_status`)
+VALUES
+  ('Bacolod City', 'Manila', '4 hours', 1200.00, 'active');
+
+INSERT INTO `schedules`
+  (`bus_id`, `route_id`, `departure_datetime`, `arrival_datetime`, `schedule_status`)
+SELECT buses.bus_id,
+       routes.route_id,
+       TIMESTAMP(DATE_ADD(CURDATE(), INTERVAL 1 DAY), '08:00:00'),
+       TIMESTAMP(DATE_ADD(CURDATE(), INTERVAL 1 DAY), '12:00:00'),
+       'scheduled'
+FROM `buses` buses
+JOIN `routes` routes
+  ON routes.origin = 'Bacolod City'
+ AND routes.destination = 'Manila'
+WHERE buses.bus_number = 'SK-BUS-002'
+LIMIT 1;
+
+--
 -- Constraints for dumped tables
 --
 

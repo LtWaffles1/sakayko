@@ -62,7 +62,7 @@ class SakayKoApi {
       return Uri.parse(_configuredUrl);
     }
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      return Uri.parse('http://10.0.2.2/SakayKo/api/index.php');
+      return Uri.parse('http://192.168.254.108/SakayKo/api/index.php');
     }
     return Uri.parse('http://localhost/SakayKo/api/index.php');
   }
@@ -112,9 +112,89 @@ class SakayKoApi {
     return Map<String, dynamic>.from(data as Map);
   }
 
+  Future<void> createRoute({
+    required String token,
+    required String origin,
+    required String destination,
+    required double fare,
+    double? distance,
+    String? estimatedDuration,
+  }) async {
+    await _request(
+      'POST',
+      'admin-create-route',
+      token: token,
+      body: {
+        'origin': origin,
+        'destination': destination,
+        'fare': fare,
+        'distance': distance,
+        'estimated_duration': estimatedDuration,
+      },
+    );
+  }
+
+  Future<void> createBus({
+    required String token,
+    required String busNumber,
+    required String busName,
+    required String busType,
+    required List<String> seats,
+  }) async {
+    await _request(
+      'POST',
+      'admin-create-bus',
+      token: token,
+      body: {
+        'bus_number': busNumber,
+        'bus_name': busName,
+        'bus_type': busType,
+        'seats': seats,
+      },
+    );
+  }
+
+  Future<void> updateBusSeats({
+    required String token,
+    required int busId,
+    required List<String> seats,
+  }) async {
+    await _request(
+      'POST',
+      'admin-update-bus-seats',
+      token: token,
+      body: {'bus_id': busId, 'seats': seats},
+    );
+  }
+
+  Future<void> createSchedule({
+    required String token,
+    required int routeId,
+    required int busId,
+    required DateTime departure,
+    required DateTime arrival,
+  }) async {
+    await _request(
+      'POST',
+      'admin-create-schedule',
+      token: token,
+      body: {
+        'route_id': routeId,
+        'bus_id': busId,
+        'departure_datetime': _dateTime(departure),
+        'arrival_datetime': _dateTime(arrival),
+      },
+    );
+  }
+
   Future<List<String>> getCities() async {
     final data = await _request('GET', 'cities');
     return (data as List<dynamic>).cast<String>();
+  }
+
+  Future<Map<String, dynamic>?> getNextTrip() async {
+    final data = await _request('GET', 'next-trip');
+    return data == null ? null : Map<String, dynamic>.from(data as Map);
   }
 
   Future<List<Map<String, dynamic>>> getSchedules({
@@ -275,5 +355,13 @@ class SakayKoApi {
     final month = date.month.toString().padLeft(2, '0');
     final day = date.day.toString().padLeft(2, '0');
     return '$year-$month-$day';
+  }
+
+  String _dateTime(DateTime date) {
+    final datePart = _dateOnly(date);
+    final hour = date.hour.toString().padLeft(2, '0');
+    final minute = date.minute.toString().padLeft(2, '0');
+    final second = date.second.toString().padLeft(2, '0');
+    return '$datePart $hour:$minute:$second';
   }
 }

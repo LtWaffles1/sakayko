@@ -8,7 +8,11 @@ MariaDB.
 
 1. Start Apache and MySQL in the XAMPP Control Panel.
 2. In phpMyAdmin, create a database named `sakayko_db`, then import
-   [`sakayko_db.sql`](./sakayko_db.sql).
+   [`sakayko_db.sql`](./sakayko_db.sql). The import includes 100 active sample
+   buses (`SK-BUS-001` through `SK-BUS-100`) with 40 seats each: 20 Tours,
+   40 Standard, and 40 Economy. It also includes an upcoming Bacolod City →
+   Manila trip on `SK-BUS-002`. Passengers can filter trips by bus type, and
+   admins choose a type when adding a bus.
 3. The API generates a random local token secret on first use and stores it in
    an ignored, web-blocked file under `api/`. The folder must be writable by
    Apache. If it is not writable, set `SAKAYKO_TOKEN_SECRET` to a private value
@@ -38,25 +42,37 @@ MariaDB.
 
    Open `http://localhost/SakayKo/`; the root `index.html` forwards to the
    built app. You can also open `http://localhost/SakayKo/build/web/` directly.
-   The browser client uses the local XAMPP API by default. For local development with Chrome instead, use
-   `flutter run -d chrome`. Android emulator builds use `10.0.2.2` to reach the
-   host machine. For a physical device or a different server, set
-   `--dart-define=SAKAYKO_API_URL=http://YOUR_HOST/SakayKo/api/index.php`.
+   The browser client uses the local XAMPP API by default. For local development
+   with Chrome instead, use `flutter run -d chrome`. This workspace's Android
+   default points to the PC LAN address `192.168.254.108`; if that address
+   changes, connect the phone and PC to the same network and use the PC's
+   current LAN IP (find it with `ipconfig`). Android emulators can override the
+   API URL with `10.0.2.2`:
+
+   ```sh
+   flutter run -d <device-id> --dart-define=SAKAYKO_API_URL=http://<PC_LAN_IP>/SakayKo/api/index.php
+   ```
+
+   Allow Apache through the PC firewall if needed. `localhost` and `10.0.2.2`
+   do not point to the PC from a physical phone. Use HTTPS rather than local
+   HTTP for production deployments.
 
 The API supports account registration and login, route-city and schedule
 search, live seat availability, passenger reservations and cancellations, and
-admin dashboard and reservation management. Route, schedule, and passenger
-sections currently provide read views. Passenger passwords are stored with
-PHP's password hashing; admin endpoints require a signed token for a user
-whose database role is `admin`.
+admin dashboard and reservation management. Admins can create routes and buses,
+configure bus seat labels, and schedule an active bus on an active route.
+Passenger passwords are stored with PHP's password hashing; admin endpoints
+require a signed token for a user whose database role is `admin`.
 
 Public signup creates passenger accounts only. To set up the first
 administrator, register a normal account, then change its `role` to `admin` in
 phpMyAdmin. After signing in with that account, use the Administrators page to
 create additional admin accounts.
 
-`Iloilo City` and `Bacolod City` are included in the city selector. Schedule
-results are read from the database, so add routes, buses, schedules, and
-`bus_seats` records in phpMyAdmin before those routes can be booked. Booking
-checks and inserts run in a database transaction to prevent a seat being
-reserved twice for the same schedule.
+`Iloilo City` and `Bacolod City` are included in the city selector. From the
+admin workspace, create routes, add buses (which creates a default seat layout),
+customize seat labels, and create schedules. Seat labels attached to existing
+reservations cannot be removed. Booking checks and inserts run in a database
+transaction to prevent a seat being reserved twice for the same schedule. On
+startup, the app selects the route and date of the first upcoming scheduled
+trip, when one exists.

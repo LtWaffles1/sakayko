@@ -147,6 +147,45 @@ function parseDate(string $date): string
     return $date;
 }
 
+function parseAdminSeats(mixed $value): array
+{
+    if (!is_array($value) || count($value) < 1 || count($value) > 100) {
+        fail(400, 'Enter between 1 and 100 seat labels.');
+    }
+
+    $seats = [];
+    $seen = [];
+    foreach ($value as $label) {
+        if (!is_string($label)) {
+            fail(400, 'Seat labels must be text.');
+        }
+        $label = trim($label);
+        $key = strtolower($label);
+        if (!preg_match('/^[A-Za-z0-9-]{1,10}$/', $label) || isset($seen[$key])) {
+            fail(400, 'Seat labels must be unique and use 1 to 10 letters, numbers, or hyphens.');
+        }
+        $seen[$key] = true;
+        $seats[] = $label;
+    }
+    return $seats;
+}
+
+function parseAdminDateTime(mixed $value, string $field): string
+{
+    if (!is_string($value)) {
+        fail(400, "$field must use YYYY-MM-DD HH:MM format.");
+    }
+    $normalized = strlen($value) === 16 ? $value . ':00' : $value;
+    $parsed = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $normalized);
+    $errors = DateTimeImmutable::getLastErrors();
+    if (!$parsed
+        || ($errors !== false && ($errors['warning_count'] || $errors['error_count']))
+        || $parsed->format('Y-m-d H:i:s') !== $normalized) {
+        fail(400, "$field must use YYYY-MM-DD HH:MM format.");
+    }
+    return $normalized;
+}
+
 function scheduleRows(PDO $pdo, array $filters = []): array
 {
     $sql = '
@@ -217,7 +256,7 @@ function reservationRows(PDO $pdo, ?int $userId): array
         SELECT res.reservation_id, res.reference_number, res.schedule_id,
                res.booking_date, res.total_amount, res.reservation_status,
                r.origin, r.destination, r.estimated_duration, r.fare,
-               s.departure_datetime, s.arrival_datetime, b.bus_name,
+               s.departure_datetime, s.arrival_datetime, b.bus_name, b.bus_type,
                GROUP_CONCAT(bs.seat_number ORDER BY bs.seat_number SEPARATOR ",") AS seat_numbers
         FROM reservations res
         JOIN schedules s ON s.schedule_id = res.schedule_id
@@ -234,7 +273,7 @@ function reservationRows(PDO $pdo, ?int $userId): array
         GROUP BY res.reservation_id, res.reference_number, res.schedule_id,
                  res.booking_date, res.total_amount, res.reservation_status,
                  r.origin, r.destination, r.estimated_duration, r.fare,
-                 s.departure_datetime, s.arrival_datetime, b.bus_name
+                 s.departure_datetime, s.arrival_datetime, b.bus_name, b.bus_type
         ORDER BY res.booking_date DESC';
     $statement = $pdo->prepare($sql);
     $statement->execute($params);
@@ -280,6 +319,23 @@ try {
         )));
         sort($cities, SORT_NATURAL | SORT_FLAG_CASE);
         respond(['data' => $cities]);
+    }
+
+    if ($method === 'GET' && $action === 'next-trip') {
+        $statement = $pdo->query(
+            'SELECT r.origin, r.destination, s.departure_datetime
+             FROM schedules s
+             JOIN routes r ON r.route_id = s.route_id
+             JOIN buses b ON b.bus_id = s.bus_id
+             WHERE s.schedule_status = "scheduled"
+               AND r.route_status = "active"
+               AND b.bus_status = "active"
+               AND s.departure_datetime >= NOW()
+             ORDER BY s.departure_datetime, s.schedule_id
+             LIMIT 1'
+        );
+        $trip = $statement->fetch();
+        respond(['data' => $trip ?: null]);
     }
 
     if ($method === 'GET' && $action === 'schedules') {
@@ -411,6 +467,214 @@ try {
             'email' => $email,
             'role' => 'admin',
         ]], 201);
+    }
+
+    if ($method === 'POST' && in_array($action, [
+        'admin-create-route',
+        'admin-create-bus',
+        'admin-update-bus-seats',
+        'admin-create-schedule',
+    ], true)) {
+        authenticatedUser($pdo, $config['token_secret'], true);
+        $body = requestBody();
+
+        if ($action === 'admin-create-route') {
+            $origin = trim((string)($body['origin'] ?? ''));
+            $destination = trim((string)($body['destination'] ?? ''));
+            $fare = $body['fare'] ?? null;
+            $distance = $body['distance'] ?? null;
+            $duration = trim((string)($body['estimated_duration'] ?? ''));
+            if ($origin === '' || mb_strlen($origin) > 100
+                || $destination === '' || mb_strlen($destination) > 100
+                || mb_strtolower($origin) === mb_strtolower($destination)) {
+                fail(400, 'Enter two different route cities (up to 100 characters each).');
+            }
+            if (!is_numeric($fare) || !is_finite((float)$fare) || (float)$fare <= 0) {
+                fail(400, 'Enter a route fare greater than zero.');
+            }
+            if ($distance !== null && $distance !== ''
+                && (!is_numeric($distance) || !is_finite((float)$distance) || (float)$distance < 0)) {
+                fail(400, 'Route distance must be zero or greater.');
+            }
+            if (mb_strlen($duration) > 50) {
+                fail(400, 'Estimated duration must be 50 characters or fewer.');
+            }
+            $statement = $pdo->prepare(
+                'INSERT INTO routes
+                    (origin, destination, distance, estimated_duration, fare, route_status)
+                 VALUES (?, ?, ?, ?, ?, "active")'
+            );
+            $statement->execute([
+                $origin,
+                $destination,
+                $distance === '' ? null : $distance,
+                $duration === '' ? null : $duration,
+                $fare,
+            ]);
+            respond(['data' => ['route_id' => (int)$pdo->lastInsertId()]], 201);
+        }
+
+        if ($action === 'admin-create-bus') {
+            $number = trim((string)($body['bus_number'] ?? ''));
+            $name = trim((string)($body['bus_name'] ?? ''));
+            $type = trim((string)($body['bus_type'] ?? ''));
+            $seats = parseAdminSeats($body['seats'] ?? null);
+            if ($number === '' || mb_strlen($number) > 30
+                || mb_strlen($name) > 100 || mb_strlen($type) > 50) {
+                fail(400, 'Enter a bus number (up to 30 characters); name and type must be 100 and 50 characters or fewer.');
+            }
+            $pdo->beginTransaction();
+            try {
+                $statement = $pdo->prepare(
+                    'INSERT INTO buses (bus_number, bus_name, bus_type, total_seats, bus_status)
+                     VALUES (?, ?, ?, ?, "active")'
+                );
+                $statement->execute([
+                    $number,
+                    $name === '' ? null : $name,
+                    $type === '' ? null : $type,
+                    count($seats),
+                ]);
+                $busId = (int)$pdo->lastInsertId();
+                $statement = $pdo->prepare(
+                    'INSERT INTO bus_seats (bus_id, seat_number) VALUES (?, ?)'
+                );
+                foreach ($seats as $seat) {
+                    $statement->execute([$busId, $seat]);
+                }
+                $pdo->commit();
+                respond(['data' => ['bus_id' => $busId]], 201);
+            } catch (Throwable $error) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                if ($error instanceof PDOException && $error->getCode() === '23000') {
+                    fail(409, 'A bus with this number already exists.');
+                }
+                throw $error;
+            }
+        }
+
+        if ($action === 'admin-update-bus-seats') {
+            $busId = filter_var($body['bus_id'] ?? null, FILTER_VALIDATE_INT);
+            if (!$busId || $busId < 1) {
+                fail(400, 'A valid bus_id is required.');
+            }
+            $seats = parseAdminSeats($body['seats'] ?? null);
+            $pdo->beginTransaction();
+            try {
+                $statement = $pdo->prepare(
+                    'SELECT seat_id, seat_number FROM bus_seats
+                     WHERE bus_id = ? FOR UPDATE'
+                );
+                $statement->execute([$busId]);
+                $existing = $statement->fetchAll();
+                if (!$existing) {
+                    $statement = $pdo->prepare('SELECT bus_id FROM buses WHERE bus_id = ? FOR UPDATE');
+                    $statement->execute([$busId]);
+                    if (!$statement->fetchColumn()) {
+                        fail(404, 'Bus not found.');
+                    }
+                }
+                $wanted = array_fill_keys(array_map('strtolower', $seats), true);
+                $existingLabels = [];
+                $removeIds = [];
+                foreach ($existing as $seat) {
+                    $key = strtolower($seat['seat_number']);
+                    $existingLabels[$key] = true;
+                    if (!isset($wanted[$key])) {
+                        $removeIds[] = (int)$seat['seat_id'];
+                    }
+                }
+                if ($removeIds) {
+                    $placeholders = implode(',', array_fill(0, count($removeIds), '?'));
+                    $statement = $pdo->prepare(
+                        "SELECT COUNT(*) FROM reservation_seats
+                         WHERE seat_id IN ($placeholders)"
+                    );
+                    $statement->execute($removeIds);
+                    if ((int)$statement->fetchColumn() > 0) {
+                        fail(409, 'Seats attached to reservations cannot be removed.');
+                    }
+                    $statement = $pdo->prepare(
+                        "DELETE FROM bus_seats WHERE seat_id IN ($placeholders)"
+                    );
+                    $statement->execute($removeIds);
+                }
+                $statement = $pdo->prepare(
+                    'INSERT INTO bus_seats (bus_id, seat_number) VALUES (?, ?)'
+                );
+                foreach ($seats as $seat) {
+                    if (!isset($existingLabels[strtolower($seat)])) {
+                        $statement->execute([$busId, $seat]);
+                    }
+                }
+                $statement = $pdo->prepare(
+                    'UPDATE buses SET total_seats = ? WHERE bus_id = ?'
+                );
+                $statement->execute([count($seats), $busId]);
+                $pdo->commit();
+                respond(['data' => ['bus_id' => (int)$busId, 'total_seats' => count($seats)]]);
+            } catch (Throwable $error) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                throw $error;
+            }
+        }
+
+        $routeId = filter_var($body['route_id'] ?? null, FILTER_VALIDATE_INT);
+        $busId = filter_var($body['bus_id'] ?? null, FILTER_VALIDATE_INT);
+        if (!$routeId || $routeId < 1 || !$busId || $busId < 1) {
+            fail(400, 'Select a valid route and bus.');
+        }
+        $departure = parseAdminDateTime($body['departure_datetime'] ?? null, 'Departure');
+        $arrival = parseAdminDateTime($body['arrival_datetime'] ?? null, 'Arrival');
+        if ($arrival <= $departure || $departure <= date('Y-m-d H:i:s')) {
+            fail(400, 'Departure must be in the future and arrival must be after departure.');
+        }
+        $statement = $pdo->prepare(
+            'SELECT route_id FROM routes WHERE route_id = ? AND route_status = "active"'
+        );
+        $statement->execute([$routeId]);
+        if (!$statement->fetchColumn()) {
+            fail(400, 'Select an active route.');
+        }
+        $pdo->beginTransaction();
+        try {
+            $statement = $pdo->prepare(
+                'SELECT bus_id FROM buses
+                 WHERE bus_id = ? AND bus_status = "active" FOR UPDATE'
+            );
+            $statement->execute([$busId]);
+            if (!$statement->fetchColumn()) {
+                fail(400, 'Select an active bus.');
+            }
+            $statement = $pdo->prepare(
+                'SELECT schedule_id FROM schedules
+                 WHERE bus_id = ? AND schedule_status = "scheduled"
+                   AND departure_datetime < ? AND arrival_datetime > ?
+                 LIMIT 1'
+            );
+            $statement->execute([$busId, $arrival, $departure]);
+            if ($statement->fetchColumn()) {
+                fail(409, 'This bus already has a schedule during that time.');
+            }
+            $statement = $pdo->prepare(
+                'INSERT INTO schedules
+                    (bus_id, route_id, departure_datetime, arrival_datetime, schedule_status)
+                 VALUES (?, ?, ?, ?, "scheduled")'
+            );
+            $statement->execute([$busId, $routeId, $departure, $arrival]);
+            $scheduleId = (int)$pdo->lastInsertId();
+            $pdo->commit();
+            respond(['data' => ['schedule_id' => $scheduleId]], 201);
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $error;
+        }
     }
 
     if ($method === 'POST' && $action === 'login') {
@@ -647,6 +911,23 @@ try {
                  ORDER BY r.origin, r.destination'
             );
             respond(['data' => $statement->fetchAll()]);
+        }
+        if ($section === 'buses') {
+            $buses = $pdo->query(
+                'SELECT bus_id, bus_number, bus_name, bus_type, total_seats, bus_status
+                 FROM buses ORDER BY bus_number'
+            )->fetchAll();
+            $statement = $pdo->prepare(
+                'SELECT seat_number FROM bus_seats WHERE bus_id = ? ORDER BY seat_number'
+            );
+            foreach ($buses as &$bus) {
+                $statement->execute([(int)$bus['bus_id']]);
+                $bus['bus_id'] = (int)$bus['bus_id'];
+                $bus['total_seats'] = (int)$bus['total_seats'];
+                $bus['seats'] = array_column($statement->fetchAll(), 'seat_number');
+            }
+            unset($bus);
+            respond(['data' => $buses]);
         }
         if ($section === 'schedules') {
             respond(['data' => scheduleRows($pdo, ['admin' => true])]);
