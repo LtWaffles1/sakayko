@@ -194,17 +194,30 @@ function scheduleRows(PDO $pdo, array $filters = []): array
                s.arrival_datetime, b.bus_id, b.bus_number, b.bus_name,
                b.bus_type, b.total_seats,
                COUNT(DISTINCT bs.seat_id) AS registered_seats,
-               COUNT(DISTINCT CASE
-                   WHEN res.reservation_status IN ("pending", "confirmed")
-                   THEN bs.seat_id END) AS reserved_seats
+               MAX(CASE
+                   WHEN LOWER(b.bus_type) = "economy"
+                   THEN COALESCE(reserved_passengers.reserved_passengers, 0)
+                   ELSE COALESCE(reserved_seats.reserved_seats, 0)
+               END) AS reserved_seats
         FROM schedules s
         JOIN routes r ON r.route_id = s.route_id
         JOIN buses b ON b.bus_id = s.bus_id
         LEFT JOIN bus_seats bs ON bs.bus_id = b.bus_id
-        LEFT JOIN reservation_seats rs ON rs.seat_id = bs.seat_id
-        LEFT JOIN reservations res
-               ON res.reservation_id = rs.reservation_id
-              AND res.schedule_id = s.schedule_id
+        LEFT JOIN (
+            SELECT schedule_id, SUM(passenger_count) AS reserved_passengers
+            FROM reservations
+            WHERE reservation_status IN ("pending", "confirmed")
+            GROUP BY schedule_id
+        ) reserved_passengers ON reserved_passengers.schedule_id = s.schedule_id
+        LEFT JOIN (
+            SELECT res.schedule_id,
+                   COUNT(DISTINCT rs.seat_id) AS reserved_seats
+            FROM reservations res
+            JOIN reservation_seats rs
+              ON rs.reservation_id = res.reservation_id
+            WHERE res.reservation_status IN ("pending", "confirmed")
+            GROUP BY res.schedule_id
+        ) reserved_seats ON reserved_seats.schedule_id = s.schedule_id
         WHERE r.route_status = "active"
           AND s.schedule_status = "scheduled"
           AND b.bus_status = "active"';
@@ -255,6 +268,7 @@ function reservationRows(PDO $pdo, ?int $userId): array
     $sql = '
         SELECT res.reservation_id, res.reference_number, res.schedule_id,
                res.booking_date, res.total_amount, res.reservation_status,
+               res.passenger_count,
                r.origin, r.destination, r.estimated_duration, r.fare,
                s.departure_datetime, s.arrival_datetime, b.bus_name, b.bus_type,
                GROUP_CONCAT(bs.seat_number ORDER BY bs.seat_number SEPARATOR ",") AS seat_numbers
@@ -272,6 +286,7 @@ function reservationRows(PDO $pdo, ?int $userId): array
     $sql .= '
         GROUP BY res.reservation_id, res.reference_number, res.schedule_id,
                  res.booking_date, res.total_amount, res.reservation_status,
+                 res.passenger_count,
                  r.origin, r.destination, r.estimated_duration, r.fare,
                  s.departure_datetime, s.arrival_datetime, b.bus_name, b.bus_type
         ORDER BY res.booking_date DESC';
@@ -283,6 +298,7 @@ function reservationRows(PDO $pdo, ?int $userId): array
         $row['schedule_id'] = (int)$row['schedule_id'];
         $row['total_amount'] = (float)$row['total_amount'];
         $row['fare'] = (float)$row['fare'];
+        $row['passenger_count'] = (int)$row['passenger_count'];
         $row['seats'] = $row['seat_numbers'] === null || $row['seat_numbers'] === ''
             ? []
             : explode(',', $row['seat_numbers']);
@@ -358,16 +374,20 @@ try {
             fail(400, 'A valid schedule_id is required.');
         }
         $statement = $pdo->prepare(
-            'SELECT b.bus_id
+            'SELECT b.bus_id, b.bus_type
              FROM schedules s JOIN buses b ON b.bus_id = s.bus_id
              WHERE s.schedule_id = ? AND s.schedule_status = "scheduled"
                AND b.bus_status = "active"'
         );
         $statement->execute([$scheduleId]);
-        $busId = $statement->fetchColumn();
-        if (!$busId) {
+        $bus = $statement->fetch();
+        if (!$bus) {
             fail(404, 'This schedule is no longer available.');
         }
+        if (strtolower((string)$bus['bus_type']) !== 'tours') {
+            fail(400, 'Only Tours trips support seat selection.');
+        }
+        $busId = (int)$bus['bus_id'];
         $statement = $pdo->prepare(
             'SELECT bs.seat_id, bs.seat_number,
                     CASE WHEN occupied.seat_id IS NULL THEN 1 ELSE 0 END AS is_available
@@ -523,6 +543,11 @@ try {
                 || mb_strlen($name) > 100 || mb_strlen($type) > 50) {
                 fail(400, 'Enter a bus number (up to 30 characters); name and type must be 100 and 50 characters or fewer.');
             }
+            $type = strtolower($type);
+            if (!in_array($type, ['tours', 'economy'], true)) {
+                fail(400, 'Bus type must be Tours or Economy.');
+            }
+            $type = ucfirst($type);
             $pdo->beginTransaction();
             try {
                 $statement = $pdo->prepare(
@@ -708,24 +733,20 @@ try {
         $user = authenticatedUser($pdo, $config['token_secret']);
         $body = requestBody();
         $scheduleId = filter_var($body['schedule_id'] ?? null, FILTER_VALIDATE_INT);
-        $seatIds = $body['seat_ids'] ?? null;
-        if (!$scheduleId || !is_array($seatIds) || count($seatIds) < 1 || count($seatIds) > 8) {
-            fail(400, 'Choose between 1 and 8 seats for a valid schedule.');
-        }
-        foreach ($seatIds as $seatId) {
-            if (!is_int($seatId) || $seatId < 1) {
-                fail(400, 'Seat selection is invalid.');
-            }
-        }
-        $seatIds = array_values(array_unique($seatIds));
-        if (count($seatIds) !== count($body['seat_ids'])) {
-            fail(400, 'A seat can only be selected once.');
+        $hasSeatIds = array_key_exists('seat_ids', $body);
+        $seatIds = $body['seat_ids'] ?? [];
+        $passengerCount = filter_var(
+            $body['passenger_count'] ?? null,
+            FILTER_VALIDATE_INT
+        );
+        if (!$scheduleId) {
+            fail(400, 'A valid schedule_id is required.');
         }
 
         $pdo->beginTransaction();
         try {
             $statement = $pdo->prepare(
-                'SELECT s.schedule_id, s.bus_id, r.fare
+                'SELECT s.schedule_id, s.bus_id, r.fare, b.bus_type
                  FROM schedules s
                  JOIN routes r ON r.route_id = s.route_id
                  JOIN buses b ON b.bus_id = s.bus_id
@@ -739,6 +760,33 @@ try {
             if (!$schedule) {
                 fail(404, 'This schedule is no longer available.');
             }
+            $busType = strtolower((string)$schedule['bus_type']);
+            if (!in_array($busType, ['tours', 'economy'], true)) {
+                fail(409, 'This bus type is not available for reservations.');
+            }
+            if ($busType === 'tours') {
+                if (!$hasSeatIds || !is_array($seatIds)
+                    || count($seatIds) < 1 || count($seatIds) > 8
+                    || array_key_exists('passenger_count', $body)) {
+                    fail(400, 'Choose between 1 and 8 seats for this Tours trip.');
+                }
+                foreach ($seatIds as $seatId) {
+                    if (!is_int($seatId) || $seatId < 1) {
+                        fail(400, 'Seat selection is invalid.');
+                    }
+                }
+                $seatIds = array_values(array_unique($seatIds));
+                if (count($seatIds) !== count($body['seat_ids'])) {
+                    fail(400, 'A seat can only be selected once.');
+                }
+                $passengerCount = count($seatIds);
+            } else {
+                if ($hasSeatIds || $passengerCount === false
+                    || $passengerCount < 1 || $passengerCount > 8) {
+                    fail(400, 'Choose between 1 and 8 Economy tickets without seat selection.');
+                }
+                $seatIds = [];
+            }
 
             $statement = $pdo->prepare(
                 'SELECT seat_id, seat_number FROM bus_seats
@@ -749,6 +797,19 @@ try {
             $seatLabels = [];
             foreach ($busSeats as $seat) {
                 $seatLabels[(int)$seat['seat_id']] = $seat['seat_number'];
+            }
+            if ($busType === 'economy') {
+                $statement = $pdo->prepare(
+                    'SELECT COALESCE(SUM(passenger_count), 0)
+                     FROM reservations
+                     WHERE schedule_id = ?
+                       AND reservation_status IN ("pending", "confirmed")'
+                );
+                $statement->execute([$scheduleId]);
+                $reservedPassengers = (int)$statement->fetchColumn();
+                if ($reservedPassengers + $passengerCount > count($busSeats)) {
+                    fail(409, 'There are not enough Economy tickets available for this trip.');
+                }
             }
             foreach ($seatIds as $seatId) {
                 if (!array_key_exists($seatId, $seatLabels)) {
@@ -773,30 +834,35 @@ try {
             $reference = 'SK' . strtoupper(bin2hex(random_bytes(5)));
             $statement = $pdo->prepare(
                 'INSERT INTO reservations
-                    (reference_number, user_id, schedule_id, total_amount, reservation_status)
-                 VALUES (?, ?, ?, ?, "pending")'
+                    (reference_number, user_id, schedule_id, total_amount,
+                     reservation_status, passenger_count)
+                 VALUES (?, ?, ?, ?, "pending", ?)'
             );
             $statement->execute([
                 $reference,
                 (int)$user['user_id'],
                 (int)$scheduleId,
-                $fare * count($seatIds),
+                $fare * $passengerCount,
+                $passengerCount,
             ]);
             $reservationId = (int)$pdo->lastInsertId();
-            $statement = $pdo->prepare(
-                'INSERT INTO reservation_seats (reservation_id, seat_id, seat_price)
-                 VALUES (?, ?, ?)'
-            );
-            foreach ($seatIds as $seatId) {
-                $statement->execute([$reservationId, $seatId, $fare]);
+            if ($seatIds) {
+                $statement = $pdo->prepare(
+                    'INSERT INTO reservation_seats (reservation_id, seat_id, seat_price)
+                     VALUES (?, ?, ?)'
+                );
+                foreach ($seatIds as $seatId) {
+                    $statement->execute([$reservationId, $seatId, $fare]);
+                }
             }
             $pdo->commit();
             respond(['data' => [
                 'reservation_id' => $reservationId,
                 'reference_number' => $reference,
                 'schedule_id' => (int)$scheduleId,
-                'total_amount' => $fare * count($seatIds),
+                'total_amount' => $fare * $passengerCount,
                 'reservation_status' => 'pending',
+                'passenger_count' => $passengerCount,
                 'seats' => array_map(
                     static fn(int $id): string => $seatLabels[$id],
                     $seatIds
@@ -967,9 +1033,12 @@ try {
              WHERE reservation_status IN ("pending", "confirmed")'
         )->fetchColumn();
         $data['seats_available'] = (int)$pdo->query(
-            '            SELECT COALESCE(SUM(GREATEST(
-               COALESCE(seat_counts.registered_seats, 0)
-                    - COALESCE(reserved.reserved_seats, 0), 0
+            '                        SELECT COALESCE(SUM(GREATEST(
+              COALESCE(seat_counts.registered_seats, 0)
+                   - CASE WHEN LOWER(b.bus_type) = "economy"
+                          THEN COALESCE(reserved_passengers.reserved_passengers, 0)
+                          ELSE COALESCE(reserved_seats.reserved_seats, 0)
+                     END, 0
             )), 0)
              FROM schedules s
              JOIN buses b ON b.bus_id = s.bus_id
@@ -978,12 +1047,21 @@ try {
                  FROM bus_seats GROUP BY bus_id
              ) seat_counts ON seat_counts.bus_id = b.bus_id
              LEFT JOIN (
-                 SELECT res.schedule_id, COUNT(DISTINCT rs.seat_id) AS reserved_seats
+                 SELECT schedule_id,
+                        SUM(passenger_count) AS reserved_passengers
+                 FROM reservations
+                 WHERE reservation_status IN ("pending", "confirmed")
+                 GROUP BY schedule_id
+             ) reserved_passengers ON reserved_passengers.schedule_id = s.schedule_id
+             LEFT JOIN (
+                 SELECT res.schedule_id,
+                        COUNT(DISTINCT rs.seat_id) AS reserved_seats
                  FROM reservations res
-                 JOIN reservation_seats rs ON rs.reservation_id = res.reservation_id
+                 JOIN reservation_seats rs
+                   ON rs.reservation_id = res.reservation_id
                  WHERE res.reservation_status IN ("pending", "confirmed")
                  GROUP BY res.schedule_id
-             ) reserved ON reserved.schedule_id = s.schedule_id
+             ) reserved_seats ON reserved_seats.schedule_id = s.schedule_id
              WHERE s.schedule_status = "scheduled" AND s.departure_datetime >= NOW()'
         )->fetchColumn();
         $data['recent_reservations'] = array_slice(reservationRows($pdo, null), 0, 5);

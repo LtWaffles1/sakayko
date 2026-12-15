@@ -51,18 +51,21 @@ class AuthSession {
 }
 
 class SakayKoApi {
-  SakayKoApi({http.Client? client}) : _client = client ?? http.Client();
+  SakayKoApi({http.Client? client, String? baseUrl})
+      : _client = client ?? http.Client(),
+        _configuredUrl = baseUrl;
 
   final http.Client _client;
-
-  static const _configuredUrl = String.fromEnvironment('SAKAYKO_API_URL');
+  final String? _configuredUrl;
 
   Uri get _endpoint {
-    if (_configuredUrl.isNotEmpty) {
-      return Uri.parse(_configuredUrl);
+    final configuredUrl =
+        _configuredUrl ?? const String.fromEnvironment('SAKAYKO_API_URL');
+    if (configuredUrl.isNotEmpty) {
+      return Uri.parse(configuredUrl);
     }
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      return Uri.parse('http://192.168.254.108/SakayKo/api/index.php');
+      return Uri.parse('http://192.168.254.103/SakayKo/api/index.php');
     }
     return Uri.parse('http://localhost/SakayKo/api/index.php');
   }
@@ -239,6 +242,22 @@ class SakayKoApi {
       body: {'schedule_id': scheduleId, 'seat_ids': seatIds},
     );
     return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<void> createUnassignedReservation({
+    required String token,
+    required int scheduleId,
+    required int passengerCount,
+  }) async {
+    await _request(
+      'POST',
+      'reservations',
+      token: token,
+      body: {
+        'schedule_id': scheduleId,
+        'passenger_count': passengerCount,
+      },
+    );
   }
 
   Future<List<Map<String, dynamic>>> getReservations({

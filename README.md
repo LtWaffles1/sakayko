@@ -9,10 +9,14 @@ MariaDB.
 1. Start Apache and MySQL in the XAMPP Control Panel.
 2. In phpMyAdmin, create a database named `sakayko_db`, then import
    [`sakayko_db.sql`](./sakayko_db.sql). The import includes 100 active sample
-   buses (`SK-BUS-001` through `SK-BUS-100`) with 40 seats each: 20 Tours,
-   40 Standard, and 40 Economy. It also includes an upcoming Bacolod City →
+   buses (`SK-BUS-001` through `SK-BUS-100`) with 40 seats each: 20 Tours
+   and 80 Economy. It also includes an upcoming Bacolod City →
    Manila trip on `SK-BUS-002`. Passengers can filter trips by bus type, and
    admins choose a type when adding a bus.
+   For an existing installation, run
+   [`api/migrations/20261215_economy_unassigned_tickets.sql`](./api/migrations/20261215_economy_unassigned_tickets.sql)
+   once in phpMyAdmin before using the updated API. It converts Standard buses
+   to Economy and records the passenger count for existing reservations.
 3. The API generates a random local token secret on first use and stores it in
    an ignored, web-blocked file under `api/`. The folder must be writable by
    Apache. If it is not writable, set `SAKAYKO_TOKEN_SECRET` to a private value
@@ -33,29 +37,43 @@ MariaDB.
    private token secret, and the exact web origin instead.
 4. Open the API health endpoint in a browser:
    `http://localhost/SakayKo/api/index.php?action=cities`.
-5. From the project directory, run `flutter pub get`, then build the web
-   bundle for its XAMPP subdirectory:
+5. Set the Flutter client's public settings in the project-root `.env` file:
 
-   ```sh
-   flutter build web --base-href /SakayKo/build/web/
+   ```dotenv
+   SAKAYKO_APP_NAME=SakayKo
+   SAKAYKO_API_URL=http://192.168.254.103/SakayKo/api/index.php
    ```
 
+   The Flutter app bundles this file, so use it only for public client
+   configuration; never put database credentials or token secrets in it. PHP
+   database and token settings remain server-side and should be configured
+   through Apache environment variables.
+6. From the project directory, run `flutter pub get` and build the web bundle:
+
+   ```sh
+   flutter build web
+   ```
+
+   The relative base URL keeps the bundle's assets working from the XAMPP
+   subdirectory without requiring an extra build flag.
    Open `http://localhost/SakayKo/`; the root `index.html` forwards to the
    built app. You can also open `http://localhost/SakayKo/build/web/` directly.
    The browser client uses the local XAMPP API by default. For local development
-   with Chrome instead, use `flutter run -d chrome`. This workspace's Android
-   default points to the PC LAN address `192.168.254.108`; if that address
-   changes, connect the phone and PC to the same network and use the PC's
-   current LAN IP (find it with `ipconfig`). Android emulators can override the
-   API URL with `10.0.2.2`:
+   with Chrome instead, use `flutter run -d chrome`. The configured API host is
+   `192.168.254.103`; connect the phone and laptop to the same network. If the
+   laptop's IP changes, update `.env`. Android emulators can use `10.0.2.2` by
+   overriding the URL at launch:
 
    ```sh
-   flutter run -d <device-id> --dart-define=SAKAYKO_API_URL=http://<PC_LAN_IP>/SakayKo/api/index.php
+   flutter run -d <device-id> --dart-define=SAKAYKO_API_URL=http://10.0.2.2/SakayKo/api/index.php
    ```
 
    Allow Apache through the PC firewall if needed. `localhost` and `10.0.2.2`
    do not point to the PC from a physical phone. Use HTTPS rather than local
    HTTP for production deployments.
+
+The Flutter code is organized into `models/`, `controllers/`, `views/`, and
+`config/`; `lib/main.dart` loads `.env` and wires the app controller to the view.
 
 The API supports account registration and login, route-city and schedule
 search, live seat availability, passenger reservations and cancellations, and
@@ -73,6 +91,8 @@ create additional admin accounts.
 admin workspace, create routes, add buses (which creates a default seat layout),
 customize seat labels, and create schedules. Seat labels attached to existing
 reservations cannot be removed. Booking checks and inserts run in a database
-transaction to prevent a seat being reserved twice for the same schedule. On
+transaction to prevent a seat being reserved twice for the same schedule.
+Tours trips use assigned seats; Economy trips reserve a ticket count without
+assigning seats. On
 startup, the app selects the route and date of the first upcoming scheduled
 trip, when one exists.

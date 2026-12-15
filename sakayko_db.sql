@@ -92,6 +92,7 @@ CREATE TABLE `reservations` (
   `schedule_id` int(11) NOT NULL,
   `booking_date` timestamp NOT NULL DEFAULT current_timestamp(),
   `total_amount` decimal(10,2) NOT NULL,
+  `passenger_count` int(11) unsigned NOT NULL DEFAULT 1,
   `reservation_status` enum('pending','confirmed','cancelled','completed') DEFAULT 'pending'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
@@ -326,7 +327,7 @@ ALTER TABLE `users`
   MODIFY `user_id` int(11) NOT NULL AUTO_INCREMENT;
 
 --
--- Seed 20 Tours, 40 Standard, and 40 Economy buses with 40 seats each
+-- Seed 20 Tours and 80 Economy buses with 40 seats each
 --
 INSERT INTO `buses`
   (`bus_number`, `bus_name`, `bus_type`, `total_seats`, `bus_status`)
@@ -334,7 +335,6 @@ SELECT CONCAT('SK-BUS-', LPAD(numbers.bus_no, 3, '0')),
        CONCAT('Bus ', LPAD(numbers.bus_no, 3, '0')),
        CASE
          WHEN numbers.bus_no <= 20 THEN 'Tours'
-         WHEN numbers.bus_no <= 60 THEN 'Standard'
          ELSE 'Economy'
        END,
        40,
