@@ -71,6 +71,8 @@ class Booking {
     required this.date,
     required this.totalAmount,
     required this.status,
+    required this.paymentMethod,
+    required this.paymentStatus,
   });
 
   final int reservationId;
@@ -81,6 +83,8 @@ class Booking {
   final DateTime date;
   final double totalAmount;
   final String status;
+  final String? paymentMethod;
+  final String? paymentStatus;
 
   bool get cancelled => status == 'cancelled' || status == 'completed';
 
@@ -111,6 +115,8 @@ class Booking {
       date: DateTime(departure.year, departure.month, departure.day),
       totalAmount: (json['total_amount'] as num).toDouble(),
       status: json['reservation_status'] as String,
+      paymentMethod: json['payment_method'] as String?,
+      paymentStatus: json['payment_status'] as String?,
     );
   }
 }

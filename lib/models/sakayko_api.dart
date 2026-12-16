@@ -50,6 +50,22 @@ class AuthSession {
       };
 }
 
+class RoadRouteDistance {
+  const RoadRouteDistance({
+    required this.distanceKm,
+    required this.economyLimitKm,
+  });
+
+  final double distanceKm;
+  final double economyLimitKm;
+
+  factory RoadRouteDistance.fromJson(Map<String, dynamic> json) =>
+      RoadRouteDistance(
+        distanceKm: (json['distance_km'] as num).toDouble(),
+        economyLimitKm: (json['economy_limit_km'] as num).toDouble(),
+      );
+}
+
 class SakayKoApi {
   SakayKoApi({http.Client? client, String? baseUrl})
       : _client = client ?? http.Client(),
@@ -59,6 +75,16 @@ class SakayKoApi {
   final String? _configuredUrl;
 
   Uri get _endpoint {
+    final browserUri = Uri.base;
+    if (kIsWeb && browserUri.path.toLowerCase().contains('/sakayko/')) {
+      return Uri(
+        scheme: browserUri.scheme,
+        host: browserUri.host,
+        port: browserUri.hasPort ? browserUri.port : null,
+        path: '/SakayKo/api/index.php',
+      );
+    }
+
     final configuredUrl =
         _configuredUrl ?? const String.fromEnvironment('SAKAYKO_API_URL');
     if (configuredUrl.isNotEmpty) {
@@ -120,7 +146,6 @@ class SakayKoApi {
     required String origin,
     required String destination,
     required double fare,
-    double? distance,
     String? estimatedDuration,
   }) async {
     await _request(
@@ -131,10 +156,20 @@ class SakayKoApi {
         'origin': origin,
         'destination': destination,
         'fare': fare,
-        'distance': distance,
         'estimated_duration': estimatedDuration,
       },
     );
+  }
+
+  Future<RoadRouteDistance> getRouteDistance(String origin, String destination,
+      {required String token}) async {
+    final data = await _request(
+      'GET',
+      'route-distance',
+      token: token,
+      query: {'origin': origin, 'destination': destination},
+    );
+    return RoadRouteDistance.fromJson(Map<String, dynamic>.from(data as Map));
   }
 
   Future<void> createBus({
@@ -176,6 +211,7 @@ class SakayKoApi {
     required int busId,
     required DateTime departure,
     required DateTime arrival,
+    required bool availableEveryday,
   }) async {
     await _request(
       'POST',
@@ -186,6 +222,7 @@ class SakayKoApi {
         'bus_id': busId,
         'departure_datetime': _dateTime(departure),
         'arrival_datetime': _dateTime(arrival),
+        'available_everyday': availableEveryday,
       },
     );
   }
@@ -240,6 +277,23 @@ class SakayKoApi {
       'reservations',
       token: token,
       body: {'schedule_id': scheduleId, 'seat_ids': seatIds},
+    );
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<Map<String, dynamic>> createPayment({
+    required String token,
+    required int reservationId,
+    required String paymentMethod,
+  }) async {
+    final data = await _request(
+      'POST',
+      'payments',
+      token: token,
+      body: {
+        'reservation_id': reservationId,
+        'payment_method': paymentMethod,
+      },
     );
     return Map<String, dynamic>.from(data as Map);
   }

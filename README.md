@@ -15,8 +15,10 @@ MariaDB.
    admins choose a type when adding a bus.
    For an existing installation, run
    [`api/migrations/20261215_economy_unassigned_tickets.sql`](./api/migrations/20261215_economy_unassigned_tickets.sql)
-   once in phpMyAdmin before using the updated API. It converts Standard buses
-   to Economy and records the passenger count for existing reservations.
+   and [`api/migrations/20261216_daily_schedules_and_bacolod_routes.sql`](./api/migrations/20261216_daily_schedules_and_bacolod_routes.sql)
+   once in phpMyAdmin before using the updated API. The latter enables daily
+   schedules and adds active, bidirectional Bacolod routes to all 12 component
+   cities in Negros Occidental at ₱140 per direction.
 3. The API generates a random local token secret on first use and stores it in
    an ignored, web-blocked file under `api/`. The folder must be writable by
    Apache. If it is not writable, set `SAKAYKO_TOKEN_SECRET` to a private value
@@ -58,8 +60,8 @@ MariaDB.
    subdirectory without requiring an extra build flag.
    Open `http://localhost/SakayKo/`; the root `index.html` forwards to the
    built app. You can also open `http://localhost/SakayKo/build/web/` directly.
-   The browser client uses the local XAMPP API by default. For local development
-   with Chrome instead, use `flutter run -d chrome`. The configured API host is
+   When served under `/SakayKo/`, the web client uses the API on the same host
+   as the app. Android and Chrome dev-server builds use the configured API host,
    `192.168.254.103`; connect the phone and laptop to the same network. If the
    laptop's IP changes, update `.env`. Android emulators can use `10.0.2.2` by
    overriding the URL at launch:
@@ -72,13 +74,25 @@ MariaDB.
    do not point to the PC from a physical phone. Use HTTPS rather than local
    HTTP for production deployments.
 
+Route distances are calculated as approximate city-center driving distances
+through the public OpenStreetMap OSRM service. La Union is represented by San
+Fernando. The configured city points cover Manila, Baguio, La Union, Cebu City,
+Dumaguete, Iloilo City, Bacolod City, and the other 12 component cities of
+Negros Occidental. The PHP server needs outbound internet access; the public
+router has no production uptime guarantee. Economy buses are limited to routes
+of 150 km or less, enforced both in the schedule form and by the API.
+
 The Flutter code is organized into `models/`, `controllers/`, `views/`, and
 `config/`; `lib/main.dart` loads `.env` and wires the app controller to the view.
 
 The API supports account registration and login, route-city and schedule
-search, live seat availability, passenger reservations and cancellations, and
-admin dashboard and reservation management. Admins can create routes and buses,
+search, live seat availability, passenger reservations, cancellations, and
+pending payment records. Payment records use the reservation total and selected
+method; they do not charge money or integrate with a payment provider. The API
+also provides admin dashboard and reservation management. Admins can create routes and buses,
 configure bus seat labels, and schedule an active bus on an active route.
+Schedules can optionally repeat every day from the selected start date; each
+day has its own departure and reservation inventory.
 Passenger passwords are stored with PHP's password hashing; admin endpoints
 require a signed token for a user whose database role is `admin`.
 
@@ -87,12 +101,12 @@ administrator, register a normal account, then change its `role` to `admin` in
 phpMyAdmin. After signing in with that account, use the Administrators page to
 create additional admin accounts.
 
-`Iloilo City` and `Bacolod City` are included in the city selector. From the
-admin workspace, create routes, add buses (which creates a default seat layout),
-customize seat labels, and create schedules. Seat labels attached to existing
-reservations cannot be removed. Booking checks and inserts run in a database
-transaction to prevent a seat being reserved twice for the same schedule.
-Tours trips use assigned seats; Economy trips reserve a ticket count without
-assigning seats. On
-startup, the app selects the route and date of the first upcoming scheduled
-trip, when one exists.
+Iloilo City, Bacolod City, and all other Negros Occidental component cities are
+included in the city selector. From the admin workspace, create routes, add
+buses (which creates a default seat layout), customize seat labels, and create
+schedules. Seat labels attached to existing reservations cannot be removed.
+Booking checks and inserts run in a database transaction to prevent a seat
+being reserved twice for the same schedule. Tours trips use assigned seats;
+Economy trips reserve a ticket count without assigning seats. On startup, the
+app selects the route and date of the first upcoming scheduled trip, when one
+exists.

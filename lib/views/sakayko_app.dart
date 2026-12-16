@@ -20,6 +20,7 @@ const surface = Color(0xFFFFFFFF);
 const surface2 = Color(0xFFF1F1F3);
 const lineColor = Color(0xFFE4E4E7);
 const busTypes = ['Tours', 'Economy'];
+const economyMaxDistanceKm = 150.0;
 
 class SakayKoApp extends StatelessWidget {
   const SakayKoApp({super.key, required this.controller});
@@ -153,6 +154,18 @@ class _ReservationShellState extends State<ReservationShell> {
     'Dumaguete',
     'Iloilo City',
     'Bacolod City',
+    'Bago City',
+    'Cadiz City',
+    'Escalante City',
+    'Himamaylan City',
+    'Kabankalan City',
+    'La Carlota City',
+    'Sagay City',
+    'San Carlos City',
+    'Silay City',
+    'Sipalay City',
+    'Talisay City',
+    'Victorias City',
   ];
   AuthSession? session;
   bool loadingRoutes = true;
@@ -596,6 +609,79 @@ class _ReservationShellState extends State<ReservationShell> {
     }
   }
 
+  Future<void> _pay(Booking booking) async {
+    final currentSession = session;
+    if (currentSession == null) return;
+    final paymentMethod = await showDialog<String>(
+      context: context,
+      builder: (context) {
+        var selectedMethod = 'cash';
+        return StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('Record payment method'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'This records a pending payment only; it does not charge or transfer money.',
+                ),
+                const SizedBox(height: 16),
+                DropdownButtonFormField<String>(
+                  initialValue: selectedMethod,
+                  decoration: const InputDecoration(labelText: 'Method'),
+                  items: const [
+                    DropdownMenuItem(value: 'cash', child: Text('Cash')),
+                    DropdownMenuItem(value: 'gcash', child: Text('GCash')),
+                    DropdownMenuItem(value: 'maya', child: Text('Maya')),
+                    DropdownMenuItem(
+                      value: 'bank_transfer',
+                      child: Text('Bank transfer'),
+                    ),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) {
+                      setDialogState(() => selectedMethod = value);
+                    }
+                  },
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, selectedMethod),
+                child: const Text('Save pending payment'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (paymentMethod == null) return;
+
+    try {
+      await _api.createPayment(
+        token: currentSession.token,
+        reservationId: booking.reservationId,
+        paymentMethod: paymentMethod,
+      );
+      await _loadBookings();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content:
+              Text('Payment method saved as pending. No money was charged.'),
+        ),
+      );
+    } on SakayKoApiException catch (error) {
+      await _handleApiError(error);
+    }
+  }
+
   Future<void> _confirmBooking(Booking booking) async {
     final currentSession = session;
     if (currentSession == null || currentSession.role != 'admin') return;
@@ -700,6 +786,7 @@ class _ReservationShellState extends State<ReservationShell> {
           bookings: bookings,
           historyOnly: pages[selectedPage] == 'Travel history',
           onCancel: _cancel,
+          onPay: _pay,
           wide: wide,
           loading: loadingBookings,
           error: bookingsError,
@@ -827,7 +914,14 @@ class _ReservationShellState extends State<ReservationShell> {
     if (!mounted) return;
     final details = await showDialog<Map<String, String>>(
       context: context,
-      builder: (context) => _RouteDialog(cities: availableCities),
+      builder: (context) => _RouteDialog(
+        cities: availableCities,
+        calculateDistance: (origin, destination) => _api.getRouteDistance(
+          origin,
+          destination,
+          token: currentSession.token,
+        ),
+      ),
     );
     if (details == null || !mounted) return;
     try {
@@ -836,9 +930,6 @@ class _ReservationShellState extends State<ReservationShell> {
         origin: details['origin']!,
         destination: details['destination']!,
         fare: double.parse(details['fare']!),
-        distance: details['distance']!.isEmpty
-            ? null
-            : double.parse(details['distance']!),
         estimatedDuration: details['duration'],
       );
       await _loadAdminSection('routes');
@@ -942,6 +1033,11 @@ class _ReservationShellState extends State<ReservationShell> {
       builder: (context) => _ScheduleDialog(
         routes: adminRoutes,
         buses: adminBuses,
+        calculateDistance: (origin, destination) => _api.getRouteDistance(
+          origin,
+          destination,
+          token: currentSession.token,
+        ),
       ),
     );
     if (details == null || !mounted) return;
@@ -952,6 +1048,7 @@ class _ReservationShellState extends State<ReservationShell> {
         busId: details['bus_id'] as int,
         departure: details['departure'] as DateTime,
         arrival: details['arrival'] as DateTime,
+        availableEveryday: details['available_everyday'] as bool,
       );
       await _loadAdminSection('schedules');
       await _loadAdminSection('overview');
@@ -2054,7 +2151,7 @@ class _RouteCard extends StatelessWidget {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  Text('Ã¢â€šÂ±${route.fare}',
+                  Text('₱${route.fare}',
                       style: const TextStyle(
                           color: ink,
                           fontWeight: FontWeight.w800,
@@ -2188,7 +2285,7 @@ class _SeatPickerDialogState extends State<_SeatPickerDialog> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-                '${widget.route.from} Ã¢â€ â€™ ${widget.route.to}  Ã‚Â·  ${widget.route.departure}',
+                '${widget.route.from} → ${widget.route.to}  ·  ${widget.route.departure}',
                 style: const TextStyle(color: muted, fontSize: 11)),
             const SizedBox(height: 15),
             Align(
@@ -2249,7 +2346,7 @@ class _SeatPickerDialogState extends State<_SeatPickerDialog> {
               : () => Navigator.pop(context, selected.toList()..sort()),
           child: Text(selected.isEmpty
               ? 'Select a seat'
-              : 'Continue Ã‚Â· Ã¢â€šÂ±${selected.length * widget.route.fare}'),
+              : 'Continue · ₱${selected.length * widget.route.fare}'),
         ),
       ],
     );
@@ -2353,6 +2450,7 @@ class _BookingsPage extends StatefulWidget {
     required this.bookings,
     required this.historyOnly,
     required this.onCancel,
+    required this.onPay,
     required this.wide,
     required this.loading,
     required this.error,
@@ -2362,6 +2460,7 @@ class _BookingsPage extends StatefulWidget {
   final List<Booking> bookings;
   final bool historyOnly;
   final ValueChanged<Booking> onCancel;
+  final ValueChanged<Booking> onPay;
   final bool wide;
   final bool loading;
   final String? error;
@@ -2428,15 +2527,15 @@ class _BookingsPageState extends State<_BookingsPage> {
                               items: const [
                                 DropdownMenuItem(
                                   value: _BookingSort.tripDateSoonest,
-                                  child: Text('Travel date Ã‚Â· soonest'),
+                                  child: Text('Travel date · soonest'),
                                 ),
                                 DropdownMenuItem(
                                   value: _BookingSort.tripDateLatest,
-                                  child: Text('Travel date Ã‚Â· latest'),
+                                  child: Text('Travel date · latest'),
                                 ),
                                 DropdownMenuItem(
                                   value: _BookingSort.busType,
-                                  child: Text('Bus type Ã‚Â· AÃ¢â‚¬â€œZ'),
+                                  child: Text('Bus type · A–Z'),
                                 ),
                               ],
                               onChanged: (value) {
@@ -2452,6 +2551,10 @@ class _BookingsPageState extends State<_BookingsPage> {
                               padding: const EdgeInsets.only(bottom: 13),
                               child: _BookingCard(
                                 booking: booking,
+                                onPay: booking.paymentStatus == null ||
+                                        booking.paymentStatus == 'failed'
+                                    ? () => widget.onPay(booking)
+                                    : null,
                                 onCancel: () => _confirmCancel(
                                     context, booking, widget.onCancel),
                               ),
@@ -2486,10 +2589,12 @@ class _BookingCard extends StatelessWidget {
   const _BookingCard({
     required this.booking,
     required this.onCancel,
+    this.onPay,
     this.onConfirm,
   });
   final Booking booking;
   final VoidCallback onCancel;
+  final VoidCallback? onPay;
   final VoidCallback? onConfirm;
 
   @override
@@ -2526,7 +2631,7 @@ class _BookingCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 14),
-          Text('${route.from}  Ã¢â€ â€™  ${route.to}',
+          Text('${route.from}  →  ${route.to}',
               style: const TextStyle(
                   color: ink, fontWeight: FontWeight.w800, fontSize: 18)),
           const SizedBox(height: 6),
@@ -2535,15 +2640,35 @@ class _BookingCard extends StatelessWidget {
                   color: ink, fontSize: 11, fontWeight: FontWeight.w700)),
           const SizedBox(height: 6),
           Text(
-              '${_formatDate(booking.date)}  Ã‚Â·  ${route.departure}  Ã‚Â·  $seatSummary',
+              '${_formatDate(booking.date)}  ·  ${route.departure}  ·  $seatSummary',
               style: const TextStyle(color: muted, fontSize: 11)),
+          if (booking.paymentStatus != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Payment: ${booking.paymentStatus} · ${booking.paymentMethod}',
+              style: const TextStyle(
+                  color: muted, fontSize: 11, fontWeight: FontWeight.w600),
+            ),
+          ],
           const SizedBox(height: 14),
           Row(
             children: [
-              Text('Ã¢â€šÂ±${booking.totalAmount.toStringAsFixed(0)}',
+              Text('₱${booking.totalAmount.toStringAsFixed(0)}',
                   style: const TextStyle(
                       color: ink, fontWeight: FontWeight.w800, fontSize: 16)),
               const Spacer(),
+              if (onPay != null &&
+                  !booking.cancelled &&
+                  (booking.status == 'pending' ||
+                      booking.status == 'confirmed')) ...[
+                OutlinedButton(
+                  onPressed: onPay,
+                  child: Text(booking.paymentStatus == 'failed'
+                      ? 'Retry payment record'
+                      : 'Add payment record'),
+                ),
+                const SizedBox(width: 8),
+              ],
               if (!booking.cancelled &&
                   (booking.status == 'pending' ||
                       booking.status == 'confirmed')) ...[
@@ -2622,7 +2747,7 @@ class _AdminPage extends StatelessWidget {
       wide: wide,
       title: title,
       subtitle: page == 'Overview'
-          ? 'HereÃ¢â‚¬â„¢s whatÃ¢â‚¬â„¢s happening across your bus service.'
+          ? 'Here’s what’s happening across your bus service.'
           : 'Manage your ${page.toLowerCase()} from one place.',
       child: error != null
           ? _LoadError(message: error!, onRetry: onRefresh)
@@ -2639,7 +2764,7 @@ class _AdminPage extends StatelessWidget {
                       .toList(),
                   detail: passengers
                       .map((passenger) =>
-                          '${passenger['email']} Ã‚Â· ${passenger['reservations']} reservations')
+                          '${passenger['email']} · ${passenger['reservations']} reservations')
                       .toList(),
                 ),
               'Administrators' => _adminUsers(admins, onCreateAdmin),
@@ -2671,7 +2796,7 @@ class _AdminPage extends StatelessWidget {
                 icon: Icons.alt_route_rounded,
                 color: ceresRed),
             _StatCard(
-                label: 'TodayÃ¢â‚¬â„¢s departures',
+                label: 'Today’s departures',
                 value: '${summary['today_departures'] ?? 0}',
                 icon: Icons.directions_bus_outlined,
                 color: brandYellow),
@@ -2762,15 +2887,15 @@ class _AdminPage extends StatelessWidget {
           rows: activeBookings
               .map((booking) => DataRow(cells: [
                     DataCell(Text(booking.reference)),
-                    DataCell(Text(
-                        '${booking.route.from} Ã¢â€ â€™ ${booking.route.to}')),
+                    DataCell(
+                        Text('${booking.route.from} → ${booking.route.to}')),
                     DataCell(Text(booking.route.busType)),
                     DataCell(Text(_formatDate(booking.date))),
                     DataCell(Text(booking.seats.isEmpty
                         ? '${booking.passengerCount} unassigned'
                         : booking.seats.join(', '))),
-                    DataCell(Text(
-                        'Ã¢â€šÂ±${booking.totalAmount.toStringAsFixed(0)}')),
+                    DataCell(
+                        Text('₱${booking.totalAmount.toStringAsFixed(0)}')),
                     DataCell(_StatusPill(
                         label: _statusLabel(booking.status),
                         color: _statusColor(booking.status))),
@@ -2870,12 +2995,15 @@ class _AdminPage extends StatelessWidget {
             message: 'Add a route to make it available for bus schedules.',
           )
         else
-          ...routes.map((route) => _AdminRecordCard(
-                icon: Icons.alt_route_rounded,
-                title: '${route['origin']} Ã¢â€ â€™ ${route['destination']}',
-                detail:
-                    'Ã¢â€šÂ±${route['fare']} Ã‚Â· ${route['schedules']} schedules Ã‚Â· ${route['route_status']}',
-              )),
+          ...routes.map((route) {
+            final distance = route['distance'];
+            return _AdminRecordCard(
+              icon: Icons.alt_route_rounded,
+              title: '${route['origin']} → ${route['destination']}',
+              detail:
+                  '₱${route['fare']} · ${distance == null ? 'distance pending' : '$distance km'} · ${route['schedules']} schedules · ${route['route_status']}',
+            );
+          }),
       ],
     );
   }
@@ -2904,9 +3032,9 @@ class _AdminPage extends StatelessWidget {
           ...buses.map((bus) => _AdminRecordCard(
                 icon: Icons.directions_bus_outlined,
                 title:
-                    '${bus['bus_number']} Ã‚Â· ${bus['bus_name'] ?? bus['bus_type'] ?? 'Bus'}',
+                    '${bus['bus_number']} · ${bus['bus_name'] ?? bus['bus_type'] ?? 'Bus'}',
                 detail:
-                    '${bus['bus_type']} Ã‚Â· ${bus['total_seats']} seats Ã‚Â· ${bus['bus_status']}',
+                    '${bus['bus_type']} · ${bus['total_seats']} seats · ${bus['bus_status']}',
                 action: TextButton.icon(
                   onPressed: () => onManageSeats(bus),
                   icon: const Icon(Icons.event_seat_outlined, size: 17),
@@ -2939,10 +3067,9 @@ class _AdminPage extends StatelessWidget {
         else
           ...schedules.map((schedule) => _AdminRecordCard(
                 icon: Icons.calendar_month_outlined,
-                title:
-                    '${schedule['origin']} Ã¢â€ â€™ ${schedule['destination']}',
+                title: '${schedule['origin']} → ${schedule['destination']}',
                 detail:
-                    '${schedule['departure_datetime']} Ã‚Â· ${schedule['bus_name'] ?? schedule['bus_type'] ?? schedule['bus_number']} Ã‚Â· ${schedule['available_seats']} seats available',
+                    '${schedule['is_daily'] == true ? 'Every day · starts ' : ''}${schedule['departure_datetime']} · ${schedule['bus_name'] ?? schedule['bus_type'] ?? schedule['bus_number']} · ${schedule['available_seats']} seats available',
               )),
       ],
     );
@@ -3011,7 +3138,7 @@ class _AdminPage extends StatelessWidget {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          '${admin['email']} Ã‚Â· ${admin['account_status']}',
+                          '${admin['email']} · ${admin['account_status']}',
                           style: const TextStyle(color: muted, fontSize: 10),
                         ),
                       ],
@@ -3249,9 +3376,13 @@ class _ProfilePage extends StatelessWidget {
 }
 
 class _RouteDialog extends StatefulWidget {
-  const _RouteDialog({required this.cities});
+  const _RouteDialog({
+    required this.cities,
+    required this.calculateDistance,
+  });
 
   final List<String> cities;
+  final Future<RoadRouteDistance> Function(String, String) calculateDistance;
 
   @override
   State<_RouteDialog> createState() => _RouteDialogState();
@@ -3264,12 +3395,18 @@ class _RouteDialogState extends State<_RouteDialog> {
   final _duration = TextEditingController();
   String? _origin;
   String? _destination;
+  String? _distanceError;
+  bool _loadingDistance = false;
+  int _distanceRequest = 0;
 
   @override
   void initState() {
     super.initState();
     if (widget.cities.isNotEmpty) _origin = widget.cities.first;
     if (widget.cities.length > 1) _destination = widget.cities[1];
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_refreshDistance());
+    });
   }
 
   @override
@@ -3280,13 +3417,51 @@ class _RouteDialogState extends State<_RouteDialog> {
     super.dispose();
   }
 
+  Future<void> _refreshDistance() async {
+    final request = ++_distanceRequest;
+    final origin = _origin;
+    final destination = _destination;
+    _distance.clear();
+    _distanceError = null;
+    if (origin == null || destination == null) {
+      setState(() => _loadingDistance = false);
+      return;
+    }
+    if (origin == destination) {
+      setState(() {
+        _loadingDistance = false;
+        _distanceError = 'Choose two different cities.';
+      });
+      return;
+    }
+
+    setState(() => _loadingDistance = true);
+    try {
+      final estimate = await widget.calculateDistance(origin, destination);
+      if (!mounted || request != _distanceRequest) return;
+      setState(() {
+        _distance.text = estimate.distanceKm.toStringAsFixed(1);
+        _distanceError = null;
+      });
+    } on SakayKoApiException catch (error) {
+      if (!mounted || request != _distanceRequest) return;
+      setState(() => _distanceError = error.message);
+    } finally {
+      if (mounted && request == _distanceRequest) {
+        setState(() => _loadingDistance = false);
+      }
+    }
+  }
+
   void _submit() {
     if (!_formKey.currentState!.validate()) return;
+    if (_loadingDistance || _distance.text.isEmpty || _distanceError != null) {
+      return;
+    }
     Navigator.pop(context, {
       'origin': _origin!,
       'destination': _destination!,
       'fare': _fare.text.trim(),
-      'distance': _distance.text.trim(),
       'duration': _duration.text.trim(),
     });
   }
@@ -3314,7 +3489,10 @@ class _RouteDialogState extends State<_RouteDialog> {
                         .toList(),
                     onChanged: widget.cities.isEmpty
                         ? null
-                        : (value) => setState(() => _origin = value),
+                        : (value) {
+                            setState(() => _origin = value);
+                            unawaited(_refreshDistance());
+                          },
                     validator: (value) =>
                         value == null ? 'Select an origin city.' : null,
                   ),
@@ -3331,7 +3509,10 @@ class _RouteDialogState extends State<_RouteDialog> {
                         .toList(),
                     onChanged: widget.cities.isEmpty
                         ? null
-                        : (value) => setState(() => _destination = value),
+                        : (value) {
+                            setState(() => _destination = value);
+                            unawaited(_refreshDistance());
+                          },
                     validator: (value) => value == null
                         ? 'Select a destination city.'
                         : value == _origin
@@ -3354,19 +3535,30 @@ class _RouteDialogState extends State<_RouteDialog> {
                   const SizedBox(height: 10),
                   TextFormField(
                     controller: _distance,
-                    keyboardType:
-                        const TextInputType.numberWithOptions(decimal: true),
-                    decoration: const InputDecoration(
-                        labelText: 'Distance (km, optional)'),
-                    validator: (value) {
-                      if (value == null || value.trim().isEmpty) return null;
-                      final distance = double.tryParse(value.trim());
-                      return distance == null ||
-                              !distance.isFinite ||
-                              distance < 0
-                          ? 'Enter a valid distance.'
-                          : null;
-                    },
+                    readOnly: true,
+                    decoration: InputDecoration(
+                      labelText: 'Road distance',
+                      suffixText: 'km',
+                      helperText:
+                          'OSRM road estimate · © OpenStreetMap contributors.',
+                      errorText: _distanceError,
+                      suffixIcon: _loadingDistance
+                          ? const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: SizedBox(
+                                width: 18,
+                                height: 18,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2),
+                              ),
+                            )
+                          : null,
+                    ),
+                    validator: (_) =>
+                        _distanceError ??
+                        (_distance.text.isEmpty
+                            ? 'Could not calculate this route distance.'
+                            : null),
                   ),
                   const SizedBox(height: 10),
                   TextFormField(
@@ -3383,7 +3575,11 @@ class _RouteDialogState extends State<_RouteDialog> {
           TextButton(
               onPressed: () => Navigator.pop(context),
               child: const Text('Cancel')),
-          FilledButton(onPressed: _submit, child: const Text('Create route')),
+          FilledButton(
+            onPressed:
+                _loadingDistance || _distance.text.isEmpty ? null : _submit,
+            child: const Text('Create route'),
+          ),
         ],
       );
 }
@@ -3463,7 +3659,7 @@ class _BusDialogState extends State<_BusDialog> {
                     controller: _seatCount,
                     keyboardType: TextInputType.number,
                     decoration: const InputDecoration(
-                        labelText: 'Number of seats (1Ã¢â‚¬â€œ100)'),
+                        labelText: 'Number of seats (1–100)'),
                     validator: (value) {
                       final count = int.tryParse(value?.trim() ?? '');
                       return count == null || count < 1 || count > 100
@@ -3473,7 +3669,7 @@ class _BusDialogState extends State<_BusDialog> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'Seats are labeled in rows of four (1A, 1B, 1C, 1DÃ¢â‚¬Â¦). You can customize them after adding the bus.',
+                    'Seats are labeled in rows of four (1A, 1B, 1C, 1D…). You can customize them after adding the bus.',
                     style: TextStyle(color: muted, fontSize: 12),
                   ),
                 ],
@@ -3560,7 +3756,7 @@ class _SeatsDialogState extends State<_SeatsDialog> {
                     }
                     if (labels.any(
                         (e) => !RegExp(r'^[A-Za-z0-9-]{1,10}$').hasMatch(e))) {
-                      return 'Use 1Ã¢â‚¬â€œ10 letters, numbers, or hyphens per label.';
+                      return 'Use 1–10 letters, numbers, or hyphens per label.';
                     }
                     return null;
                   },
@@ -3582,9 +3778,15 @@ class _SeatsDialogState extends State<_SeatsDialog> {
 }
 
 class _ScheduleDialog extends StatefulWidget {
-  const _ScheduleDialog({required this.routes, required this.buses});
+  const _ScheduleDialog({
+    required this.routes,
+    required this.buses,
+    required this.calculateDistance,
+  });
+
   final List<Map<String, dynamic>> routes;
   final List<Map<String, dynamic>> buses;
+  final Future<RoadRouteDistance> Function(String, String) calculateDistance;
 
   @override
   State<_ScheduleDialog> createState() => _ScheduleDialogState();
@@ -3596,6 +3798,11 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
   late final List<Map<String, dynamic>> _buses;
   int? _routeId;
   int? _busId;
+  bool _availableEveryday = false;
+  final Map<int, RoadRouteDistance> _calculatedDistances = {};
+  bool _distanceLoading = false;
+  String? _distanceError;
+  int _distanceRequest = 0;
   DateTime _departure = DateTime.now().add(const Duration(days: 1));
   DateTime _arrival = DateTime.now().add(const Duration(days: 1, hours: 4));
 
@@ -3609,7 +3816,14 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
         widget.buses.where((bus) => bus['bus_status'] == 'active').toList();
     _routeId =
         _routes.isEmpty ? null : (_routes.first['route_id'] as num).toInt();
-    _busId = _buses.isEmpty ? null : (_buses.first['bus_id'] as num).toInt();
+    _ensureCompatibleBus(_selectedDistance, _selectedEconomyLimit);
+    final selectedRoute = _selectedRoute;
+    if (selectedRoute != null && _selectedDistance == null) {
+      _distanceLoading = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_loadRouteDistance(_routeId!));
+      });
+    }
     _departure = DateTime(
       _departure.year,
       _departure.month,
@@ -3617,6 +3831,129 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
       8,
     );
     _arrival = _departure.add(const Duration(hours: 4));
+  }
+
+  Map<String, dynamic>? get _selectedRoute {
+    for (final route in _routes) {
+      if ((route['route_id'] as num).toInt() == _routeId) return route;
+    }
+    return null;
+  }
+
+  double? _storedDistance(Map<String, dynamic> route) {
+    final value = route['distance'];
+    final distance = value is num
+        ? value.toDouble()
+        : value is String
+            ? double.tryParse(value)
+            : null;
+    return distance != null && distance > 0 ? distance : null;
+  }
+
+  double? _distanceFor(Map<String, dynamic> route) {
+    final stored = _storedDistance(route);
+    if (stored != null) return stored;
+    final routeId = (route['route_id'] as num).toInt();
+    return _calculatedDistances[routeId]?.distanceKm;
+  }
+
+  double? get _selectedDistance {
+    final route = _selectedRoute;
+    return route == null ? null : _distanceFor(route);
+  }
+
+  double get _selectedEconomyLimit {
+    final route = _selectedRoute;
+    if (route == null) return economyMaxDistanceKm;
+    final routeId = (route['route_id'] as num).toInt();
+    return _calculatedDistances[routeId]?.economyLimitKm ??
+        economyMaxDistanceKm;
+  }
+
+  bool _isEconomy(Map<String, dynamic> bus) =>
+      (bus['bus_type'] as String? ?? '').toLowerCase() == 'economy';
+
+  bool _busIsAllowed(
+    Map<String, dynamic> bus,
+    double? distance,
+    double economyLimit,
+  ) =>
+      !_isEconomy(bus) || (distance != null && distance <= economyLimit);
+
+  void _ensureCompatibleBus(double? distance, double economyLimit) {
+    final selectedBus = _buses.where((bus) =>
+        (bus['bus_id'] as num).toInt() == _busId &&
+        _busIsAllowed(bus, distance, economyLimit));
+    if (selectedBus.isNotEmpty) return;
+    for (final bus in _buses) {
+      if (_busIsAllowed(bus, distance, economyLimit)) {
+        _busId = (bus['bus_id'] as num).toInt();
+        return;
+      }
+    }
+    _busId = null;
+  }
+
+  void _selectRoute(int? routeId) {
+    if (routeId == null) return;
+    _distanceRequest++;
+    setState(() {
+      _routeId = routeId;
+      _distanceError = null;
+      _distanceLoading = false;
+      _ensureCompatibleBus(_selectedDistance, _selectedEconomyLimit);
+      if (_selectedDistance == null) _distanceLoading = true;
+    });
+    if (_selectedDistance == null) unawaited(_loadRouteDistance(routeId));
+  }
+
+  Future<void> _loadRouteDistance(int routeId) async {
+    Map<String, dynamic>? route;
+    for (final candidate in _routes) {
+      if ((candidate['route_id'] as num).toInt() == routeId) {
+        route = candidate;
+        break;
+      }
+    }
+    if (route == null) return;
+
+    final cachedDistance = _distanceFor(route);
+    if (cachedDistance != null) {
+      if (mounted && _routeId == routeId) {
+        setState(() {
+          _distanceLoading = false;
+          _distanceError = null;
+          _ensureCompatibleBus(cachedDistance, _selectedEconomyLimit);
+        });
+      }
+      return;
+    }
+
+    final request = ++_distanceRequest;
+    try {
+      final estimate = await widget.calculateDistance(
+        route['origin'] as String,
+        route['destination'] as String,
+      );
+      if (!mounted || request != _distanceRequest) return;
+      setState(() {
+        _calculatedDistances[routeId] = estimate;
+        if (_routeId == routeId) {
+          _distanceLoading = false;
+          _distanceError = null;
+          _ensureCompatibleBus(estimate.distanceKm, estimate.economyLimitKm);
+        }
+      });
+    } on SakayKoApiException catch (error) {
+      if (!mounted || request != _distanceRequest) return;
+      setState(() {
+        if (_routeId == routeId) {
+          _distanceLoading = false;
+          _distanceError = error.message;
+          _ensureCompatibleBus(null, _selectedEconomyLimit);
+        }
+      });
+    }
   }
 
   Future<DateTime?> _pickDateTime(DateTime initial) async {
@@ -3639,7 +3976,7 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
     final date = MaterialLocalizations.of(context).formatMediumDate(value);
     final time = MaterialLocalizations.of(context)
         .formatTimeOfDay(TimeOfDay.fromDateTime(value));
-    return '$date Ã‚Â· $time';
+    return '$date · $time';
   }
 
   void _submit() {
@@ -3652,6 +3989,7 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
       'bus_id': _busId!,
       'departure': _departure,
       'arrival': _arrival,
+      'available_everyday': _availableEveryday,
     });
   }
 
@@ -3667,46 +4005,143 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Schedule frequency',
+                      style: TextStyle(
+                        color: ink,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment<bool>(
+                        value: false,
+                        label: Text('One-time'),
+                      ),
+                      ButtonSegment<bool>(
+                        value: true,
+                        label: Text('Every day'),
+                      ),
+                    ],
+                    selected: {_availableEveryday},
+                    onSelectionChanged: (selection) => setState(
+                      () => _availableEveryday = selection.first,
+                    ),
+                    showSelectedIcon: false,
+                  ),
+                  if (_availableEveryday)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          'Repeats daily starting on the selected date.',
+                          style: TextStyle(color: muted, fontSize: 11),
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 12),
                   DropdownButtonFormField<int>(
                     initialValue: _routeId,
                     decoration: const InputDecoration(
                       labelText: 'Existing route',
-                      helperText: 'Origin Ã¢â€ â€™ destination',
+                      helperText: 'Origin → destination',
                     ),
                     items: _routes
                         .map((route) => DropdownMenuItem<int>(
                               value: (route['route_id'] as num).toInt(),
                               child: Text(
-                                  '${route['origin']} Ã¢â€ â€™ ${route['destination']}'),
+                                '${route['origin']} → ${route['destination']}'
+                                '${_distanceFor(route) == null ? '' : ' · ${_distanceFor(route)!.toStringAsFixed(1)} km'}',
+                              ),
                             ))
                         .toList(),
-                    onChanged: _routes.isEmpty
-                        ? null
-                        : (value) => setState(() => _routeId = value),
+                    onChanged: _routes.isEmpty ? null : _selectRoute,
                     validator: (value) =>
                         value == null ? 'Add an active route first.' : null,
+                  ),
+                  const SizedBox(height: 4),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      _distanceLoading
+                          ? 'Calculating road distance...'
+                          : _selectedDistance != null
+                              ? 'Road distance: ${_selectedDistance!.toStringAsFixed(1)} km. Economy limit: ${_selectedEconomyLimit.toStringAsFixed(0)} km.'
+                              : _distanceError ??
+                                  'Road distance is required to schedule this route.',
+                      style: TextStyle(
+                        color: _distanceError == null ? muted : ceresRed,
+                        fontSize: 11,
+                      ),
+                    ),
                   ),
                   const SizedBox(height: 10),
                   DropdownButtonFormField<int>(
                     initialValue: _busId,
-                    decoration: const InputDecoration(labelText: 'Active bus'),
-                    items: _buses
-                        .map((bus) => DropdownMenuItem<int>(
-                              value: (bus['bus_id'] as num).toInt(),
+                    decoration: const InputDecoration(
+                      labelText: 'Active bus',
+                      helperText: 'Economy buses are limited to short routes.',
+                    ),
+                    items: _buses.map((bus) {
+                      final allowed = _busIsAllowed(
+                        bus,
+                        _selectedDistance,
+                        _selectedEconomyLimit,
+                      );
+                      return DropdownMenuItem<int>(
+                        value: (bus['bus_id'] as num).toInt(),
+                        enabled: allowed,
+                        child: Row(
+                          children: [
+                            Expanded(
                               child: Text(
-                                  '${bus['bus_number']} Ã‚Â· ${bus['total_seats']} seats'),
-                            ))
-                        .toList(),
+                                '${bus['bus_number']} · ${bus['total_seats']} seats',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: _isEconomy(bus)
+                                    ? const Color(0xFFFFF3C4)
+                                    : const Color(0xFFE8EEF8),
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: Text(
+                                bus['bus_type'] as String? ?? 'Unknown',
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }).toList(),
                     onChanged: _buses.isEmpty
                         ? null
-                        : (value) => setState(() => _busId = value),
-                    validator: (value) =>
-                        value == null ? 'Add an active bus first.' : null,
+                        : (value) {
+                            if (value == null) return;
+                            setState(() => _busId = value);
+                          },
+                    validator: (value) => value == null
+                        ? _buses.isEmpty
+                            ? 'Add an active bus first.'
+                            : 'No compatible active bus is selected.'
+                        : null,
                   ),
                   const SizedBox(height: 16),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Departure'),
+                    title: Text(_availableEveryday ? 'Starts on' : 'Departure'),
                     subtitle: Text(_dateTimeLabel(_departure)),
                     trailing: const Icon(Icons.edit_calendar_outlined),
                     onTap: () async {
@@ -3756,6 +4191,17 @@ class _ScheduleDialogState extends State<_ScheduleDialog> {
           FilledButton(
             onPressed: _routes.isEmpty ||
                     _buses.isEmpty ||
+                    _busId == null ||
+                    _distanceLoading ||
+                    _selectedDistance == null ||
+                    _distanceError != null ||
+                    !_buses.any((bus) =>
+                        (bus['bus_id'] as num).toInt() == _busId &&
+                        _busIsAllowed(
+                          bus,
+                          _selectedDistance,
+                          _selectedEconomyLimit,
+                        )) ||
                     !_departure.isAfter(DateTime.now()) ||
                     !_arrival.isAfter(_departure)
                 ? null
@@ -3845,7 +4291,7 @@ class _AdminRegistrationDialogState extends State<_AdminRegistrationDialog> {
                   maxLength: 16,
                   maxLengthEnforcement: MaxLengthEnforcement.enforced,
                   decoration: InputDecoration(
-                    labelText: 'Password (8Ã¢â‚¬â€œ16 characters)',
+                    labelText: 'Password (8–16 characters)',
                     prefixIcon: const Icon(Icons.lock_outline),
                     suffixIcon: IconButton(
                       onPressed: () =>
@@ -3860,7 +4306,7 @@ class _AdminRegistrationDialogState extends State<_AdminRegistrationDialog> {
                   validator: (value) {
                     final length = value?.length ?? 0;
                     if (length < 8 || length > 16) {
-                      return 'Password must be 8Ã¢â‚¬â€œ16 characters.';
+                      return 'Password must be 8–16 characters.';
                     }
                     return null;
                   },

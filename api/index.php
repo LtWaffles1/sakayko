@@ -20,6 +20,8 @@ final class ApiError extends RuntimeException
     }
 }
 
+const ECONOMY_MAX_DISTANCE_KM = 150.0;
+
 function respond(array $body, int $status = 200): never
 {
     http_response_code($status);
@@ -50,6 +52,80 @@ function database(array $config): PDO
         PDO::ATTR_EMULATE_PREPARES => false,
     ]);
     return $connection;
+}
+
+function roadRouteDistanceKm(string $origin, string $destination): float
+{
+    // La Union uses San Fernando as its representative city-center point.
+    $cityCoordinates = [
+        'bacolod city' => [122.9509, 10.6765],
+        'bago city' => [122.8386, 10.5378],
+        'baguio' => [120.5960, 16.4023],
+        'cadiz city' => [123.2880, 10.9465],
+        'cebu city' => [123.8854, 10.3157],
+        'dumaguete' => [123.3054, 9.3068],
+        'escalante city' => [123.4990, 10.8406],
+        'himamaylan city' => [122.8700, 10.0985],
+        'iloilo city' => [122.5621, 10.7202],
+        'kabankalan city' => [122.8140, 9.9907],
+        'la carlota city' => [122.9216, 10.4245],
+        'la union' => [120.3209, 16.6159],
+        'manila' => [120.9842, 14.5995],
+        'sagay city' => [123.4170, 10.8888],
+        'san carlos city' => [123.4110, 10.4812],
+        'silay city' => [122.9770, 10.7970],
+        'sipalay city' => [122.4050, 9.7517],
+        'talisay city' => [122.9673, 10.7377],
+        'victorias city' => [123.0710, 10.9017],
+    ];
+    $originKey = mb_strtolower(trim($origin));
+    $destinationKey = mb_strtolower(trim($destination));
+    if (!isset($cityCoordinates[$originKey], $cityCoordinates[$destinationKey])) {
+        fail(400, 'Road distance is not configured for one of these cities.');
+    }
+    if ($originKey === $destinationKey) {
+        fail(400, 'Origin and destination must be different cities.');
+    }
+
+    [$originLongitude, $originLatitude] = $cityCoordinates[$originKey];
+    [$destinationLongitude, $destinationLatitude] = $cityCoordinates[$destinationKey];
+    $url = sprintf(
+        'https://router.project-osrm.org/route/v1/driving/%s,%s;%s,%s?overview=false&steps=false',
+        $originLongitude,
+        $originLatitude,
+        $destinationLongitude,
+        $destinationLatitude
+    );
+    $curl = curl_init($url);
+    if ($curl === false) {
+        fail(502, 'Could not start the road distance service request.');
+    }
+    curl_setopt_array($curl, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 15,
+        CURLOPT_USERAGENT => 'SakayKo/1.0 (road distance lookup)',
+        CURLOPT_HTTPHEADER => ['Accept: application/json'],
+    ]);
+    $response = curl_exec($curl);
+    $status = (int)curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+    $error = curl_error($curl);
+    curl_close($curl);
+
+    if (!is_string($response) || $status < 200 || $status >= 300) {
+        error_log('SakayKo road distance service failed: ' . ($error ?: 'HTTP ' . $status));
+        fail(502, 'The road distance service is unavailable. Please try again.');
+    }
+    $result = json_decode($response, true);
+    if (!is_array($result)) {
+        fail(502, 'The road distance service returned an invalid response.');
+    }
+    $meters = $result['routes'][0]['distance'] ?? null;
+    if (($result['code'] ?? null) !== 'Ok' || !is_numeric($meters) || (float)$meters <= 0) {
+        fail(422, 'No driving route was found between these cities.');
+    }
+
+    return round((float)$meters / 1000, 1);
 }
 
 function requestBody(): array
@@ -189,7 +265,7 @@ function parseAdminDateTime(mixed $value, string $field): string
 function scheduleRows(PDO $pdo, array $filters = []): array
 {
     $sql = '
-        SELECT s.schedule_id, s.route_id, r.origin, r.destination,
+        SELECT s.schedule_id, s.route_id, s.is_daily, r.origin, r.destination,
                r.estimated_duration, r.fare, s.departure_datetime,
                s.arrival_datetime, b.bus_id, b.bus_number, b.bus_name,
                b.bus_type, b.total_seats,
@@ -221,6 +297,11 @@ function scheduleRows(PDO $pdo, array $filters = []): array
         WHERE r.route_status = "active"
           AND s.schedule_status = "scheduled"
           AND b.bus_status = "active"';
+    if (!empty($filters['admin'])) {
+        $sql .= ' AND (s.is_daily = 1 OR s.daily_template_id IS NULL)';
+    } else {
+        $sql .= ' AND s.is_daily = 0';
+    }
     $params = [];
 
     if (isset($filters['origin'])) {
@@ -239,7 +320,7 @@ function scheduleRows(PDO $pdo, array $filters = []): array
     }
 
     $sql .= '
-        GROUP BY s.schedule_id, s.route_id, r.origin, r.destination,
+        GROUP BY s.schedule_id, s.route_id, s.is_daily, r.origin, r.destination,
                  r.estimated_duration, r.fare, s.departure_datetime,
                  s.arrival_datetime, b.bus_id, b.bus_number, b.bus_name,
                  b.bus_type, b.total_seats
@@ -258,9 +339,163 @@ function scheduleRows(PDO $pdo, array $filters = []): array
         $row['schedule_id'] = (int)$row['schedule_id'];
         $row['route_id'] = (int)$row['route_id'];
         $row['bus_id'] = (int)$row['bus_id'];
+        $row['is_daily'] = (bool)$row['is_daily'];
         unset($row['registered_seats'], $row['reserved_seats']);
     }
     return $rows;
+}
+
+function createDailyOccurrences(
+    PDO $pdo,
+    string $date,
+    ?string $origin = null,
+    ?string $destination = null
+): void {
+    $sql = '
+        INSERT INTO schedules
+            (bus_id, route_id, departure_datetime, arrival_datetime,
+             schedule_status, is_daily, daily_template_id, occurrence_date)
+        SELECT template.bus_id, template.route_id,
+               TIMESTAMP(?, TIME(template.departure_datetime)),
+               TIMESTAMP(
+                   DATE_ADD(
+                       ?,
+                       INTERVAL DATEDIFF(
+                           DATE(template.arrival_datetime),
+                           DATE(template.departure_datetime)
+                       ) DAY
+                   ),
+                   TIME(template.arrival_datetime)
+               ),
+               "scheduled", 0, template.schedule_id, ?
+        FROM schedules template
+        JOIN routes r ON r.route_id = template.route_id
+        JOIN buses b ON b.bus_id = template.bus_id
+        WHERE template.is_daily = 1
+          AND template.schedule_status = "scheduled"
+          AND r.route_status = "active"
+          AND b.bus_status = "active"
+          AND DATE(template.departure_datetime) <= ?';
+    $params = [$date, $date, $date, $date];
+    if ($origin !== null) {
+        $sql .= ' AND r.origin = ?';
+        $params[] = $origin;
+    }
+    if ($destination !== null) {
+        $sql .= ' AND r.destination = ?';
+        $params[] = $destination;
+    }
+    $sql .= '
+        ON DUPLICATE KEY UPDATE
+            occurrence_date = VALUES(occurrence_date)';
+
+    $pdo->prepare($sql)->execute($params);
+}
+
+function dailyInterval(
+    string $departure,
+    string $arrival,
+    string $date
+): array {
+    $templateDeparture = new DateTimeImmutable($departure);
+    $templateArrival = new DateTimeImmutable($arrival);
+    $duration = $templateArrival->getTimestamp() - $templateDeparture->getTimestamp();
+    $start = new DateTimeImmutable(
+        $date . ' ' . $templateDeparture->format('H:i:s')
+    );
+    return [$start, $start->modify('+' . $duration . ' seconds')];
+}
+
+function intervalsOverlap(
+    DateTimeImmutable $firstStart,
+    DateTimeImmutable $firstEnd,
+    DateTimeImmutable $secondStart,
+    DateTimeImmutable $secondEnd
+): bool {
+    return $firstStart < $secondEnd && $firstEnd > $secondStart;
+}
+
+function dailyPatternsOverlap(
+    string $firstDeparture,
+    string $firstArrival,
+    string $secondDeparture,
+    string $secondArrival
+): bool {
+    $firstStart = new DateTimeImmutable($firstDeparture);
+    $firstEnd = new DateTimeImmutable($firstArrival);
+    $secondStart = new DateTimeImmutable($secondDeparture);
+    $secondEnd = new DateTimeImmutable($secondArrival);
+    $firstDuration = $firstEnd->getTimestamp() - $firstStart->getTimestamp();
+    $secondDuration = $secondEnd->getTimestamp() - $secondStart->getTimestamp();
+    $secondsPerDay = 86400;
+    $firstTime = (int)$firstStart->format('G') * 3600
+        + (int)$firstStart->format('i') * 60
+        + (int)$firstStart->format('s');
+    $secondTime = (int)$secondStart->format('G') * 3600
+        + (int)$secondStart->format('i') * 60
+        + (int)$secondStart->format('s');
+    $delta = ($secondTime - $firstTime + $secondsPerDay) % $secondsPerDay;
+
+    return $firstDuration >= $secondsPerDay
+        || $secondDuration >= $secondsPerDay
+        || $delta < $firstDuration
+        || $secondsPerDay - $delta < $secondDuration;
+}
+
+function assertDailyScheduleAvailable(
+    PDO $pdo,
+    int $busId,
+    string $departure,
+    string $arrival
+): void {
+    $startDate = substr($departure, 0, 10);
+    $statement = $pdo->prepare(
+        'SELECT departure_datetime, arrival_datetime
+         FROM schedules
+         WHERE bus_id = ? AND schedule_status = "scheduled" AND is_daily = 1'
+    );
+    $statement->execute([$busId]);
+    foreach ($statement->fetchAll() as $existing) {
+        if (dailyPatternsOverlap(
+            $departure,
+            $arrival,
+            (string)$existing['departure_datetime'],
+            (string)$existing['arrival_datetime']
+        )) {
+            fail(409, 'This bus already has a schedule during that time.');
+        }
+    }
+
+    $statement = $pdo->prepare(
+        'SELECT departure_datetime, arrival_datetime
+         FROM schedules
+         WHERE bus_id = ? AND schedule_status = "scheduled"
+           AND is_daily = 0 AND daily_template_id IS NULL
+           AND arrival_datetime > ?'
+    );
+    $statement->execute([$busId, $startDate . ' 00:00:00']);
+    foreach ($statement->fetchAll() as $existing) {
+        $existingDeparture = new DateTimeImmutable(
+            (string)$existing['departure_datetime']
+        );
+        $existingArrival = new DateTimeImmutable(
+            (string)$existing['arrival_datetime']
+        );
+        $date = max($startDate, $existingDeparture->format('Y-m-d'));
+        $lastDate = $existingArrival->format('Y-m-d');
+        while ($date <= $lastDate) {
+            [$newStart, $newEnd] = dailyInterval($departure, $arrival, $date);
+            if (intervalsOverlap(
+                $newStart,
+                $newEnd,
+                $existingDeparture,
+                $existingArrival
+            )) {
+                fail(409, 'This bus already has a schedule during that time.');
+            }
+            $date = (new DateTimeImmutable($date))->modify('+1 day')->format('Y-m-d');
+        }
+    }
 }
 
 function reservationRows(PDO $pdo, ?int $userId): array
@@ -269,6 +504,12 @@ function reservationRows(PDO $pdo, ?int $userId): array
         SELECT res.reservation_id, res.reference_number, res.schedule_id,
                res.booking_date, res.total_amount, res.reservation_status,
                res.passenger_count,
+               (SELECT payment_method FROM payments
+                WHERE reservation_id = res.reservation_id
+                ORDER BY payment_id DESC LIMIT 1) AS payment_method,
+               (SELECT payment_status FROM payments
+                WHERE reservation_id = res.reservation_id
+                ORDER BY payment_id DESC LIMIT 1) AS payment_status,
                r.origin, r.destination, r.estimated_duration, r.fare,
                s.departure_datetime, s.arrival_datetime, b.bus_name, b.bus_type,
                GROUP_CONCAT(bs.seat_number ORDER BY bs.seat_number SEPARATOR ",") AS seat_numbers
@@ -312,6 +553,19 @@ try {
     $method = $_SERVER['REQUEST_METHOD'];
     $action = $_GET['action'] ?? '';
 
+    if ($method === 'GET' && $action === 'route-distance') {
+        authenticatedUser($pdo, $config['token_secret'], true);
+        $origin = trim((string)($_GET['origin'] ?? ''));
+        $destination = trim((string)($_GET['destination'] ?? ''));
+        if ($origin === '' || $destination === '') {
+            fail(400, 'Select both an origin and destination.');
+        }
+        respond(['data' => [
+            'distance_km' => roadRouteDistanceKm($origin, $destination),
+            'economy_limit_km' => ECONOMY_MAX_DISTANCE_KM,
+        ]]);
+    }
+
     if ($method === 'GET' && $action === 'cities') {
         $statement = $pdo->query(
             'SELECT city FROM (
@@ -331,6 +585,18 @@ try {
                 'Dumaguete',
                 'Iloilo City',
                 'Bacolod City',
+                'Bago City',
+                'Cadiz City',
+                'Escalante City',
+                'Himamaylan City',
+                'Kabankalan City',
+                'La Carlota City',
+                'Sagay City',
+                'San Carlos City',
+                'Silay City',
+                'Sipalay City',
+                'Talisay City',
+                'Victorias City',
             ]
         )));
         sort($cities, SORT_NATURAL | SORT_FLAG_CASE);
@@ -338,6 +604,9 @@ try {
     }
 
     if ($method === 'GET' && $action === 'next-trip') {
+        $today = new DateTimeImmutable('today');
+        createDailyOccurrences($pdo, $today->format('Y-m-d'));
+        createDailyOccurrences($pdo, $today->modify('+1 day')->format('Y-m-d'));
         $statement = $pdo->query(
             'SELECT r.origin, r.destination, s.departure_datetime
              FROM schedules s
@@ -361,6 +630,7 @@ try {
         if ($origin === '' || $destination === '') {
             fail(400, 'Select both an origin and destination.');
         }
+        createDailyOccurrences($pdo, $date, $origin, $destination);
         respond(['data' => scheduleRows($pdo, [
             'origin' => $origin,
             'destination' => $destination,
@@ -502,7 +772,6 @@ try {
             $origin = trim((string)($body['origin'] ?? ''));
             $destination = trim((string)($body['destination'] ?? ''));
             $fare = $body['fare'] ?? null;
-            $distance = $body['distance'] ?? null;
             $duration = trim((string)($body['estimated_duration'] ?? ''));
             if ($origin === '' || mb_strlen($origin) > 100
                 || $destination === '' || mb_strlen($destination) > 100
@@ -512,13 +781,10 @@ try {
             if (!is_numeric($fare) || !is_finite((float)$fare) || (float)$fare <= 0) {
                 fail(400, 'Enter a route fare greater than zero.');
             }
-            if ($distance !== null && $distance !== ''
-                && (!is_numeric($distance) || !is_finite((float)$distance) || (float)$distance < 0)) {
-                fail(400, 'Route distance must be zero or greater.');
-            }
             if (mb_strlen($duration) > 50) {
                 fail(400, 'Estimated duration must be 50 characters or fewer.');
             }
+            $distance = roadRouteDistanceKm($origin, $destination);
             $statement = $pdo->prepare(
                 'INSERT INTO routes
                     (origin, destination, distance, estimated_duration, fare, route_status)
@@ -527,7 +793,7 @@ try {
             $statement->execute([
                 $origin,
                 $destination,
-                $distance === '' ? null : $distance,
+                $distance,
                 $duration === '' ? null : $duration,
                 $fare,
             ]);
@@ -655,25 +921,60 @@ try {
         }
         $departure = parseAdminDateTime($body['departure_datetime'] ?? null, 'Departure');
         $arrival = parseAdminDateTime($body['arrival_datetime'] ?? null, 'Arrival');
+        $availableEveryday = ($body['available_everyday'] ?? false) === true;
         if ($arrival <= $departure || $departure <= date('Y-m-d H:i:s')) {
             fail(400, 'Departure must be in the future and arrival must be after departure.');
         }
         $statement = $pdo->prepare(
-            'SELECT route_id FROM routes WHERE route_id = ? AND route_status = "active"'
+            'SELECT route_id, origin, destination, distance
+             FROM routes WHERE route_id = ? AND route_status = "active"'
         );
         $statement->execute([$routeId]);
-        if (!$statement->fetchColumn()) {
+        $route = $statement->fetch();
+        if (!$route) {
             fail(400, 'Select an active route.');
+        }
+        if (!is_numeric($route['distance']) || (float)$route['distance'] <= 0) {
+            $route['distance'] = roadRouteDistanceKm(
+                (string)$route['origin'],
+                (string)$route['destination']
+            );
+            $statement = $pdo->prepare(
+                'UPDATE routes SET distance = ? WHERE route_id = ? AND distance IS NULL'
+            );
+            $statement->execute([$route['distance'], $routeId]);
         }
         $pdo->beginTransaction();
         try {
             $statement = $pdo->prepare(
-                'SELECT bus_id FROM buses
+                'SELECT bus_id, bus_type FROM buses
                  WHERE bus_id = ? AND bus_status = "active" FOR UPDATE'
             );
             $statement->execute([$busId]);
-            if (!$statement->fetchColumn()) {
+            $bus = $statement->fetch();
+            if (!$bus) {
                 fail(400, 'Select an active bus.');
+            }
+            if (strtolower((string)$bus['bus_type']) === 'economy'
+                && (float)$route['distance'] > ECONOMY_MAX_DISTANCE_KM) {
+                fail(
+                    400,
+                    sprintf(
+                        'Economy buses are limited to routes of %.0f km or less. This route is %.1f km.',
+                        ECONOMY_MAX_DISTANCE_KM,
+                        (float)$route['distance']
+                    )
+                );
+            }
+            if ($availableEveryday) {
+                assertDailyScheduleAvailable(
+                    $pdo,
+                    $busId,
+                    $departure,
+                    $arrival
+                );
+            } else {
+                createDailyOccurrences($pdo, substr($departure, 0, 10));
             }
             $statement = $pdo->prepare(
                 'SELECT schedule_id FROM schedules
@@ -685,13 +986,26 @@ try {
             if ($statement->fetchColumn()) {
                 fail(409, 'This bus already has a schedule during that time.');
             }
-            $statement = $pdo->prepare(
-                'INSERT INTO schedules
-                    (bus_id, route_id, departure_datetime, arrival_datetime, schedule_status)
-                 VALUES (?, ?, ?, ?, "scheduled")'
-            );
-            $statement->execute([$busId, $routeId, $departure, $arrival]);
-            $scheduleId = (int)$pdo->lastInsertId();
+            if ($availableEveryday) {
+                $statement = $pdo->prepare(
+                    'INSERT INTO schedules
+                        (bus_id, route_id, departure_datetime, arrival_datetime,
+                         schedule_status, is_daily)
+                     VALUES (?, ?, ?, ?, "scheduled", 1)'
+                );
+                $statement->execute([$busId, $routeId, $departure, $arrival]);
+                $scheduleId = (int)$pdo->lastInsertId();
+                createDailyOccurrences($pdo, substr($departure, 0, 10));
+            } else {
+                $statement = $pdo->prepare(
+                    'INSERT INTO schedules
+                        (bus_id, route_id, departure_datetime, arrival_datetime,
+                         schedule_status)
+                     VALUES (?, ?, ?, ?, "scheduled")'
+                );
+                $statement->execute([$busId, $routeId, $departure, $arrival]);
+                $scheduleId = (int)$pdo->lastInsertId();
+            }
             $pdo->commit();
             respond(['data' => ['schedule_id' => $scheduleId]], 201);
         } catch (Throwable $error) {
@@ -876,6 +1190,90 @@ try {
         }
     }
 
+    if ($method === 'POST' && $action === 'payments') {
+        $user = authenticatedUser($pdo, $config['token_secret']);
+        $body = requestBody();
+        $reservationId = filter_var(
+            $body['reservation_id'] ?? null,
+            FILTER_VALIDATE_INT
+        );
+        $paymentMethod = $body['payment_method'] ?? null;
+        if (!$reservationId || !is_string($paymentMethod)
+            || !in_array($paymentMethod, ['cash', 'gcash', 'maya', 'bank_transfer'], true)) {
+            fail(400, 'A valid reservation_id and payment_method are required.');
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $statement = $pdo->prepare(
+                'SELECT reservation_id, user_id, total_amount, reservation_status
+                 FROM reservations WHERE reservation_id = ? FOR UPDATE'
+            );
+            $statement->execute([$reservationId]);
+            $reservation = $statement->fetch();
+            if (!$reservation) {
+                fail(404, 'Reservation not found.');
+            }
+            if ($user['role'] !== 'admin'
+                && (int)$reservation['user_id'] !== (int)$user['user_id']) {
+                fail(403, 'You can only record payments for your own reservations.');
+            }
+            if (!in_array($reservation['reservation_status'], ['pending', 'confirmed'], true)) {
+                fail(409, 'This reservation can no longer receive a payment.');
+            }
+
+            $statement = $pdo->prepare(
+                'SELECT payment_id, payment_method, amount, payment_status
+                 FROM payments
+                 WHERE reservation_id = ? AND payment_status IN ("pending", "paid")
+                 ORDER BY payment_id DESC LIMIT 1'
+            );
+            $statement->execute([$reservationId]);
+            $existingPayment = $statement->fetch();
+            if ($existingPayment) {
+                if ($existingPayment['payment_status'] === 'paid') {
+                    fail(409, 'This reservation has already been paid.');
+                }
+                if ($existingPayment['payment_method'] !== $paymentMethod) {
+                    fail(409, 'A pending payment already exists for this reservation.');
+                }
+                $pdo->commit();
+                respond(['data' => [
+                    'payment_id' => (int)$existingPayment['payment_id'],
+                    'reservation_id' => (int)$reservationId,
+                    'payment_method' => $existingPayment['payment_method'],
+                    'amount' => (float)$existingPayment['amount'],
+                    'payment_status' => $existingPayment['payment_status'],
+                ]]);
+            }
+
+            $statement = $pdo->prepare(
+                'INSERT INTO payments
+                    (reservation_id, payment_method, amount, payment_status)
+                 VALUES (?, ?, ?, "pending")'
+            );
+            $statement->execute([
+                $reservationId,
+                $paymentMethod,
+                $reservation['total_amount'],
+            ]);
+            $paymentId = (int)$pdo->lastInsertId();
+            $pdo->commit();
+            respond(['data' => [
+                'payment_id' => $paymentId,
+                'reservation_id' => (int)$reservationId,
+                'payment_method' => $paymentMethod,
+                'amount' => (float)$reservation['total_amount'],
+                'payment_status' => 'pending',
+            ]], 201);
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $error;
+        }
+    }
+
     if ($method === 'POST' && $action === 'cancel') {
         $user = authenticatedUser($pdo, $config['token_secret']);
         $body = requestBody();
@@ -1026,7 +1424,9 @@ try {
         )->fetchColumn();
         $data['today_departures'] = (int)$pdo->query(
             'SELECT COUNT(*) FROM schedules
-             WHERE schedule_status = "scheduled" AND DATE(departure_datetime) = CURDATE()'
+             WHERE schedule_status = "scheduled"
+               AND ((is_daily = 0 AND DATE(departure_datetime) = CURDATE())
+                    OR (is_daily = 1 AND DATE(departure_datetime) <= CURDATE()))'
         )->fetchColumn();
         $data['active_reservations'] = (int)$pdo->query(
             'SELECT COUNT(*) FROM reservations

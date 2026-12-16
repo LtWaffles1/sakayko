@@ -139,6 +139,9 @@ CREATE TABLE `schedules` (
   `departure_datetime` datetime NOT NULL,
   `arrival_datetime` datetime NOT NULL,
   `schedule_status` enum('scheduled','departed','cancelled') DEFAULT 'scheduled',
+  `is_daily` tinyint(1) NOT NULL DEFAULT 0,
+  `daily_template_id` int(11) DEFAULT NULL,
+  `occurrence_date` date DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp()
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
@@ -246,7 +249,8 @@ ALTER TABLE `schedules`
   ADD PRIMARY KEY (`schedule_id`),
   ADD KEY `bus_id` (`bus_id`),
   ADD KEY `idx_schedule_departure` (`departure_datetime`),
-  ADD KEY `idx_schedule_route` (`route_id`);
+  ADD KEY `idx_schedule_route` (`route_id`),
+  ADD UNIQUE KEY `uq_daily_schedule_occurrence` (`daily_template_id`, `occurrence_date`);
 
 --
 -- Indexes for table `system_settings`
@@ -377,6 +381,41 @@ INSERT INTO `routes`
 VALUES
   ('Bacolod City', 'Manila', '4 hours', 1200.00, 'active');
 
+INSERT INTO `routes`
+  (`origin`, `destination`, `fare`, `route_status`)
+SELECT new_routes.origin, new_routes.destination, 140.00, 'active'
+FROM (
+  SELECT 'Bacolod City' AS origin, 'Bago City' AS destination
+  UNION ALL SELECT 'Bago City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'Cadiz City'
+  UNION ALL SELECT 'Cadiz City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'Escalante City'
+  UNION ALL SELECT 'Escalante City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'Himamaylan City'
+  UNION ALL SELECT 'Himamaylan City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'Kabankalan City'
+  UNION ALL SELECT 'Kabankalan City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'La Carlota City'
+  UNION ALL SELECT 'La Carlota City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'Sagay City'
+  UNION ALL SELECT 'Sagay City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'San Carlos City'
+  UNION ALL SELECT 'San Carlos City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'Silay City'
+  UNION ALL SELECT 'Silay City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'Sipalay City'
+  UNION ALL SELECT 'Sipalay City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'Talisay City'
+  UNION ALL SELECT 'Talisay City', 'Bacolod City'
+  UNION ALL SELECT 'Bacolod City', 'Victorias City'
+  UNION ALL SELECT 'Victorias City', 'Bacolod City'
+) AS new_routes
+WHERE NOT EXISTS (
+  SELECT 1 FROM `routes` existing
+  WHERE existing.origin = new_routes.origin
+    AND existing.destination = new_routes.destination
+);
+
 INSERT INTO `schedules`
   (`bus_id`, `route_id`, `departure_datetime`, `arrival_datetime`, `schedule_status`)
 SELECT buses.bus_id,
@@ -433,7 +472,8 @@ ALTER TABLE `reservation_seats`
 --
 ALTER TABLE `schedules`
   ADD CONSTRAINT `schedules_ibfk_1` FOREIGN KEY (`bus_id`) REFERENCES `buses` (`bus_id`),
-  ADD CONSTRAINT `schedules_ibfk_2` FOREIGN KEY (`route_id`) REFERENCES `routes` (`route_id`);
+  ADD CONSTRAINT `schedules_ibfk_2` FOREIGN KEY (`route_id`) REFERENCES `routes` (`route_id`),
+  ADD CONSTRAINT `schedules_daily_template_fk` FOREIGN KEY (`daily_template_id`) REFERENCES `schedules` (`schedule_id`);
 COMMIT;
 
 /*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
